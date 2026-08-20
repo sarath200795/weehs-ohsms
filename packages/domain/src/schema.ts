@@ -508,19 +508,44 @@ function assessGranularityChange(current: ModuleSchema, next: ModuleSchema): Sch
     })
   }
 
-  if (b.workflow.length === 0) {
+  // ── Emptying a lifecycle, versus never having had one ────────────────────
+  //
+  // This used to refuse ANY empty workflow: "a module needs at least one stage".
+  // That assumed every module is staged, and three of the training schemas are
+  // legitimately not — a course, a session and a certification record carry no
+  // status in the reference implementation, because there is nothing for them to
+  // progress through. Blocking them made their own shipped defaults unpublishable.
+  //
+  // The hazard the rule was reaching for is real but narrower: a module that HAS
+  // stages losing them all strands every record in a stage that no longer exists.
+  // That case is already caught above, by removedStages — and caught better, since
+  // it names which stages went. So the check here is only for the transition from
+  // some to none, which is what makes it a migration rather than a configuration.
+  //
+  // The stage machine already tolerates the empty case: firstStage returns '',
+  // isTerminal and nextStage guard on length, and a module with no workflow simply
+  // never calls initialStage.
+  if (a.workflow.length > 0 && b.workflow.length === 0) {
     changes.push({
       severity: 'blocked',
       field: 'granularity.workflow',
-      message: 'A module needs at least one workflow stage.',
+      message:
+        'Removing every workflow stage would strand each record in a stage that no longer ' +
+        'exists. A module that never had stages may keep none, but one that has them cannot ' +
+        'drop them all.',
     })
   }
 
-  if (b.classifications.length === 0) {
+  // Same distinction. A module with nothing to classify may have no
+  // classifications; one that HAS them cannot lose them all, because existing
+  // records keep a classification that can no longer be chosen or explained.
+  if (a.classifications.length > 0 && b.classifications.length === 0) {
     changes.push({
       severity: 'blocked',
       field: 'granularity.classifications',
-      message: 'A module needs at least one classification.',
+      message:
+        'Removing every classification would leave existing records classified in a way that ' +
+        'can no longer be chosen, and no way to classify a new one.',
     })
   }
 

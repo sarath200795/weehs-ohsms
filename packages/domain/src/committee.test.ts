@@ -5,7 +5,11 @@ import {
   COMMITTEE_STATUSES,
   COMMITTEE_TYPES,
   COMMITTEE_TYPE_DEFINITIONS,
+  DEFAULT_MEETING_TYPE,
+  EXTERNAL_ATTENDEE_DEPT,
+  EXTERNAL_ATTENDEE_ROLE,
   FREQUENCY_INTERVAL_DAYS,
+  MEETING_CADENCE_REQUIREMENTS,
   MEETING_DUE_LEVELS,
   MEETING_DUE_LEVEL_LABELS,
   MEETING_DUE_LEVEL_RANK,
@@ -13,6 +17,8 @@ import {
   MEETING_FREQUENCIES,
   MEETING_KINDS,
   MEETING_STATUSES,
+  MEETING_TYPES,
+  MONTH_NAMES,
   STATUTORY_COMPOSITION,
   STATUTORY_QUORUM,
   VOLUNTARY_QUORUM,
@@ -34,16 +40,22 @@ import {
   compositionProblems,
   compositionRuleFor,
   defaultQuorumFor,
+  externalAttendee,
   isCommitteeType,
+  isExternalAttendee,
   isMeetingFrequency,
+  isMeetingType,
   isStatutoryCommittee,
   lastQuorateMeetingDate,
+  meetingCadenceRequirement,
   meetingHasHappened,
   meetingQuorum,
   memberIsActive,
   membersInRole,
   newCommitteeMember,
   owesMeetings,
+  pendingMeetingSubject,
+  pendingMeetingTypes,
   quorumRuleOf,
   rosterRemovals,
   seatsBySide,
@@ -59,6 +71,7 @@ import {
   type Committee,
   type CommitteeMember,
   type Meeting,
+  type MeetingType,
   type QuorumRule,
 } from './committee'
 import {
@@ -146,6 +159,8 @@ const attended = (ids: readonly string[], roster: readonly CommitteeMember[]): A
     name: m.name,
     present: ids.includes(m.id),
     apology: ids.includes(m.id) ? '' : 'Leave',
+    role: m.designation,
+    dept: '',
   }))
 
 const meeting = (over: Partial<Meeting> = {}): Meeting => ({
@@ -162,10 +177,11 @@ const meeting = (over: Partial<Meeting> = {}): Meeting => ({
   updatedBy: 'u1',
   deletedAt: null,
   kind: 'regular',
+  type: 'HSE Committee Meeting',
   heldOn: shift(-10),
   startTime: '10:30',
   venue: 'Plant conference room',
-  agenda: '1. Previous minutes  2. Incident review',
+  subject: 'Monthly HSE committee — incident review',
   preRequisites: 'Monthly inspection report',
   minutes: 'enc:v1:opaque',
   decisions: 'enc:v1:opaque',
@@ -716,10 +732,10 @@ describe('assessQuorum', () => {
     // An attendance register assembled by two people can duplicate a row; counting rows
     // would let one person satisfy a quorum of two.
     const duplicated: AttendanceEntry[] = [
-      { memberId: 'm_chair', name: 'Anita Rao', present: true, apology: '' },
-      { memberId: 'm_chair', name: 'Anita Rao', present: true, apology: '' },
-      { memberId: 'm_w1', name: 'Deepa Nair', present: true, apology: '' },
-      { memberId: 'm_w1', name: 'Deepa Nair', present: true, apology: '' },
+      { memberId: 'm_chair', name: 'Anita Rao', present: true, apology: '', role: '', dept: '' },
+      { memberId: 'm_chair', name: 'Anita Rao', present: true, apology: '', role: '', dept: '' },
+      { memberId: 'm_w1', name: 'Deepa Nair', present: true, apology: '', role: '', dept: '' },
+      { memberId: 'm_w1', name: 'Deepa Nair', present: true, apology: '', role: '', dept: '' },
     ]
     const verdict = assessQuorum(rule, roster, duplicated, TODAY)
     expect(verdict.present).toBe(2)
@@ -728,11 +744,11 @@ describe('assessQuorum', () => {
 
   it('never counts a guest towards the quorum', () => {
     const withGuests: AttendanceEntry[] = [
-      { memberId: 'm_chair', name: 'Anita Rao', present: true, apology: '' },
-      { memberId: 'm_w1', name: 'Deepa Nair', present: true, apology: '' },
-      { memberId: null, name: 'External safety adviser', present: true, apology: '' },
-      { memberId: null, name: 'Contractor supervisor', present: true, apology: '' },
-      { memberId: 'not_on_this_committee', name: 'Someone else', present: true, apology: '' },
+      { memberId: 'm_chair', name: 'Anita Rao', present: true, apology: '', role: '', dept: '' },
+      { memberId: 'm_w1', name: 'Deepa Nair', present: true, apology: '', role: '', dept: '' },
+      { memberId: null, name: 'External safety adviser', present: true, apology: '', role: '', dept: '' },
+      { memberId: null, name: 'Contractor supervisor', present: true, apology: '', role: '', dept: '' },
+      { memberId: 'not_on_this_committee', name: 'Someone else', present: true, apology: '', role: '', dept: '' },
     ]
     const verdict = assessQuorum(rule, roster, withGuests, TODAY)
     expect(verdict.present).toBe(2)
@@ -810,13 +826,15 @@ describe('assessQuorum', () => {
       name: m.name,
       present: false,
       apology: 'Leave',
+      role: m.designation,
+      dept: '',
     }))
     expect(assessQuorum(rule, roster, absent, TODAY).present).toBe(0)
   })
 
   it('treats a non-boolean `present` as absent rather than as attendance', () => {
     const dodgy = [
-      { memberId: 'm_chair', name: 'Anita Rao', present: 'yes' as never, apology: '' },
+      { memberId: 'm_chair', name: 'Anita Rao', present: 'yes' as never, apology: '', role: '', dept: '' },
     ]
     expect(assessQuorum(rule, roster, dodgy, TODAY).present).toBe(0)
   })
@@ -1488,7 +1506,7 @@ describe('validateMeeting', () => {
   it('carries attendance shape errors through', () => {
     const errors = validateMeeting(
       meeting({
-        attendance: [{ memberId: 'm_chair', name: '', present: true, apology: '' }],
+        attendance: [{ memberId: 'm_chair', name: '', present: true, apology: '', role: '', dept: '' }],
       }),
       TODAY,
       parent,
@@ -1505,15 +1523,15 @@ describe('validateAttendance', () => {
   it('accepts a guest row with a null member id', () => {
     expect(
       validateAttendance([
-        { memberId: null, name: 'External adviser', present: true, apology: '' },
+        { memberId: null, name: 'External adviser', present: true, apology: '', role: '', dept: '' },
       ]),
     ).toEqual([])
   })
 
   it('reports a member listed twice', () => {
     const errors = validateAttendance([
-      { memberId: 'a', name: 'Anita', present: true, apology: '' },
-      { memberId: 'a', name: 'Anita', present: false, apology: 'Leave' },
+      { memberId: 'a', name: 'Anita', present: true, apology: '', role: '', dept: '' },
+      { memberId: 'a', name: 'Anita', present: false, apology: 'Leave', role: '', dept: '' },
     ])
     expect(fields(errors)).toContain('attendance[1]')
     expect(messages(errors)).toMatch(/listed twice/)
@@ -1521,12 +1539,12 @@ describe('validateAttendance', () => {
 
   it('requires a name and a boolean present flag', () => {
     expect(
-      fields(validateAttendance([{ memberId: null, name: '  ', present: true, apology: '' }])),
+      fields(validateAttendance([{ memberId: null, name: '  ', present: true, apology: '', role: '', dept: '' }])),
     ).toContain('attendance[0].name')
     expect(
       fields(
         validateAttendance([
-          { memberId: null, name: 'X', present: 'yes' as never, apology: '' },
+          { memberId: null, name: 'X', present: 'yes' as never, apology: '', role: '', dept: '' },
         ]),
       ),
     ).toContain('attendance[0].present')
@@ -1534,7 +1552,7 @@ describe('validateAttendance', () => {
 
   it('rejects a member id that is neither a string nor null', () => {
     expect(
-      fields(validateAttendance([{ memberId: 7 as never, name: 'X', present: true, apology: '' }])),
+      fields(validateAttendance([{ memberId: 7 as never, name: 'X', present: true, apology: '', role: '', dept: '' }])),
     ).toContain('attendance[0].memberId')
   })
 })
@@ -1560,6 +1578,194 @@ describe('blankAttendance', () => {
   it('produces a register that is never quorate on its own', () => {
     const rows = blankAttendance(statutoryRoster(), TODAY)
     expect(assessQuorum(quorumRuleOf(committee()), statutoryRoster(), rows, TODAY).met).toBe(false)
+  })
+})
+
+// ── The meeting category, and the statutory calendar built on it ──────────────
+//
+// These values are the reference implementation's, stored verbatim — display strings,
+// not codes. That makes them uniquely fragile: they are re-asserted as string literals
+// in rules/52-committees.rules, and a rule that tests a value no record carries DENIES
+// rather than errors. So the first test here is a byte-for-byte pin, and it is meant to
+// fail loudly the moment anybody "tidies" one of them.
+
+describe('meeting categories', () => {
+  it('stores the reference’s six categories verbatim, in its order', () => {
+    expect([...MEETING_TYPES]).toEqual([
+      'HSE Committee Meeting',
+      'Risk Assessment Review',
+      'Policy Review',
+      'Emergency Planning',
+      'Management of Change',
+      'Management Review',
+    ])
+  })
+
+  it('stores the label, not a normalised code', () => {
+    // Its own assertion because it is a decision, not an accident: every other select
+    // in this module stores snake_case. If a future change normalises these, the rules
+    // fragment and every stored record have to move with them.
+    for (const type of MEETING_TYPES) {
+      expect(type, type).toMatch(/[A-Z]/)
+      expect(type, type).toContain(' ')
+    }
+  })
+
+  it('opens a new meeting on the category the reference defaults to', () => {
+    expect(DEFAULT_MEETING_TYPE).toBe('HSE Committee Meeting')
+    expect(isMeetingType(DEFAULT_MEETING_TYPE)).toBe(true)
+  })
+
+  it('recognises only these six, exactly as spelled', () => {
+    expect(isMeetingType('Policy Review')).toBe(true)
+    expect(isMeetingType('policy_review')).toBe(false)
+    expect(isMeetingType('Policy review')).toBe(false)
+    expect(isMeetingType(undefined)).toBe(false)
+  })
+
+  it('refuses a meeting with no category, or an unrecognised one', () => {
+    expect(fields(validateMeeting(meeting({ type: undefined as never }), TODAY))).toContain('type')
+    expect(fields(validateMeeting(meeting({ type: 'Policy review' as never }), TODAY))).toContain(
+      'type',
+    )
+    expect(validateMeeting(meeting({ type: 'Management of Change' }), TODAY)).toEqual([])
+  })
+})
+
+describe('the statutory calendar', () => {
+  const YEAR = 2026
+  const AUGUST = 7
+
+  const logged = (
+    type: MeetingType,
+    heldOn: string,
+    over: Partial<Pick<Meeting, 'deletedAt'>> = {},
+  ): Pick<Meeting, 'type' | 'heldOn' | 'deletedAt'> => ({
+    type,
+    heldOn,
+    deletedAt: null,
+    ...over,
+  })
+
+  it('requires every category except Management of Change', () => {
+    const required = MEETING_CADENCE_REQUIREMENTS.map((r) => r.type)
+    for (const type of MEETING_TYPES) {
+      expect(required.includes(type), type).toBe(type !== 'Management of Change')
+    }
+    // Convened by an event, not by the calendar. Flagging it would put a row on the
+    // list that nothing can ever clear.
+    expect(meetingCadenceRequirement('Management of Change')).toBeNull()
+  })
+
+  it('keeps the reference’s wording, including its one inconsistency', () => {
+    expect(meetingCadenceRequirement('HSE Committee Meeting')?.label).toBe('Monthly Requirement')
+    // 'Annual' and 'Yearly' mean the same thing here and both are checked over the
+    // calendar year. The difference is the reference's own and is reproduced verbatim.
+    expect(meetingCadenceRequirement('Risk Assessment Review')?.label).toBe('Annual Requirement')
+    expect(meetingCadenceRequirement('Risk Assessment Review')?.period).toBe('year')
+    expect(meetingCadenceRequirement('Policy Review')?.label).toBe('Yearly Requirement')
+  })
+
+  it('reports every requirement pending when nothing has been logged', () => {
+    expect(pendingMeetingTypes([], AUGUST, YEAR)).toEqual(
+      MEETING_CADENCE_REQUIREMENTS.map((r) => r.type),
+    )
+  })
+
+  it('clears the monthly requirement with a meeting in that month only', () => {
+    const august = [logged('HSE Committee Meeting', '2026-08-03')]
+    expect(pendingMeetingTypes(august, AUGUST, YEAR)).not.toContain('HSE Committee Meeting')
+    // Same year, wrong month: the monthly duty is per calendar month.
+    expect(pendingMeetingTypes(august, AUGUST - 1, YEAR)).toContain('HSE Committee Meeting')
+  })
+
+  it('clears an annual requirement from anywhere in the same calendar year', () => {
+    const january = [logged('Policy Review', '2026-01-19')]
+    expect(pendingMeetingTypes(january, AUGUST, YEAR)).not.toContain('Policy Review')
+    expect(pendingMeetingTypes(january, AUGUST, YEAR + 1)).toContain('Policy Review')
+  })
+
+  it('does not let one category discharge another', () => {
+    const rows = [logged('HSE Committee Meeting', '2026-08-03')]
+    expect(pendingMeetingTypes(rows, AUGUST, YEAR)).toContain('Policy Review')
+  })
+
+  it('does not let a withdrawn meeting discharge a requirement', () => {
+    // The reference hard-deletes, so a deleted meeting is simply absent from the list
+    // it iterates. Ours soft-deletes, and letting a withdrawn record count would make
+    // withdrawal a way to fabricate compliance.
+    const withdrawn = [
+      logged('Policy Review', '2026-03-02', { deletedAt: '2026-04-01T00:00:00.000Z' }),
+    ]
+    expect(pendingMeetingTypes(withdrawn, AUGUST, YEAR)).toContain('Policy Review')
+  })
+
+  it('ignores a meeting whose date cannot be read rather than crediting it', () => {
+    for (const bad of ['', 'last Tuesday', '2026', '2026-13-01']) {
+      expect(pendingMeetingTypes([logged('Policy Review', bad)], AUGUST, YEAR), bad).toContain(
+        'Policy Review',
+      )
+    }
+  })
+
+  it('counts a meeting that has not happened yet — replicating the reference', () => {
+    // Deliberate, and I think a mistake in the reference: a diary entry nobody has
+    // attended discharges a statutory review here, which is exactly the failure
+    // `meetingHasHappened` exists to prevent on the other cadence. Replicated rather
+    // than quietly tightened, and pinned by this test so the behaviour is a decision
+    // somebody can find rather than an accident.
+    const diaryEntry = [logged('Policy Review', '2026-12-31')]
+    expect(pendingMeetingTypes(diaryEntry, AUGUST, YEAR)).not.toContain('Policy Review')
+  })
+
+  it('composes the pre-filled subject exactly as the reference does', () => {
+    expect(pendingMeetingSubject('HSE Committee Meeting', AUGUST, YEAR)).toBe(
+      'HSE Committee Meeting _ August _ 2026',
+    )
+    expect(MONTH_NAMES).toHaveLength(12)
+    expect(MONTH_NAMES[0]).toBe('January')
+  })
+})
+
+describe('external attendees', () => {
+  it('stamps the reference’s external role and department', () => {
+    const guest = externalAttendee('  Ravi Menon  ')
+    expect(guest.name).toBe('Ravi Menon')
+    expect(guest.role).toBe(EXTERNAL_ATTENDEE_ROLE)
+    expect(guest.dept).toBe(EXTERNAL_ATTENDEE_DEPT)
+    expect(guest.memberId).toBeNull()
+    // Recorded because they were there. The reference has no absent-guest concept: an
+    // external attendee is only ever added to the list of people who came.
+    expect(guest.present).toBe(true)
+    expect(isExternalAttendee(guest)).toBe(true)
+    expect(validateAttendance([guest])).toEqual([])
+  })
+
+  it('is never counted towards a quorum', () => {
+    // The whole reason a guest carries a null memberId. Two members and four
+    // contractors looks well attended and is not a quorate committee meeting.
+    const roster = statutoryRoster()
+    const verdict = assessQuorum(
+      STATUTORY_QUORUM,
+      roster,
+      [
+        ...attended(['m_chair'], roster).filter((r) => r.present),
+        externalAttendee('Contractor supervisor'),
+        externalAttendee('Visiting inspector'),
+      ],
+      TODAY,
+    )
+    expect(verdict.present).toBe(1)
+    expect(verdict.guestsPresent).toBe(2)
+    expect(verdict.met).toBe(false)
+  })
+
+  it('seeds a member’s role from the roster so the printed column is filled', () => {
+    const rows = blankAttendance(statutoryRoster(), TODAY)
+    // Every fixture member is an 'Operator'; the point is that the column is never
+    // blank on a document somebody signs.
+    expect(rows.every((r) => r.role !== '')).toBe(true)
+    expect(rows.every((r) => r.dept === '')).toBe(true)
   })
 })
 
@@ -1616,10 +1822,11 @@ describe('the committee schemas and this module agree', () => {
     const keys = new Set(MEETING_SCHEMA.fields.map((f) => f.key))
     for (const key of [
       'kind',
+      'type',
       'heldOn',
       'startTime',
       'venue',
-      'agenda',
+      'subject',
       'preRequisites',
       'minutes',
       'decisions',
@@ -1627,6 +1834,29 @@ describe('the committee schemas and this module agree', () => {
     ]) {
       expect(keys.has(key), key).toBe(true)
     }
+  })
+
+  it('offers the six categories as the meeting form’s options, verbatim', () => {
+    const type = MEETING_SCHEMA.fields.find((f) => f.key === 'type')
+    expect(type?.label).toBe('Meeting Category')
+    expect(type?.type).toBe('select')
+    expect(type?.required).toBe(true)
+    expect(type?.options).toEqual([...MEETING_TYPES])
+  })
+
+  it('groups meetings by category, not by kind', () => {
+    // `granularity.classifications` is read as "the categories this module has" by the
+    // schema editor and by anything that groups records, and the reference groups by
+    // category. `kind` stays a field but is not the grouping axis.
+    expect(MEETING_SCHEMA.granularity.classifications).toEqual([...MEETING_TYPES])
+  })
+
+  it('captures the subject as the reference does: one line, capped, required', () => {
+    const subject = MEETING_SCHEMA.fields.find((f) => f.key === 'subject')
+    expect(subject?.label).toBe('Subject / Primary Agenda')
+    expect(subject?.type).toBe('text')
+    expect(subject?.required).toBe(true)
+    expect(subject?.validation?.maxLength).toBe(200)
   })
 
   it('does NOT declare the roster or the attendance register as fields', () => {
@@ -1652,7 +1882,7 @@ describe('the committee schemas and this module agree', () => {
 
   it('keeps everything a list or a chart needs in the clear', () => {
     const plain = MEETING_SCHEMA.fields.filter((f) => !isEncrypted(f.sensitivity)).map((f) => f.key)
-    for (const key of ['kind', 'heldOn', 'agenda']) expect(plain, key).toContain(key)
+    for (const key of ['kind', 'type', 'heldOn', 'subject']) expect(plain, key).toContain(key)
     for (const field of COMMITTEE_SCHEMA.fields) {
       expect(isEncrypted(field.sensitivity), field.key).toBe(false)
     }
@@ -1692,10 +1922,11 @@ describe('the committee schemas and this module agree', () => {
   it('accepts a form-shaped meeting submission', () => {
     const values = {
       kind: 'regular',
+      type: 'HSE Committee Meeting',
       heldOn: shift(-1),
       startTime: '10:30',
       venue: 'Conference room',
-      agenda: '1. Previous minutes',
+      subject: 'Previous minutes and the ladder near-miss',
       preRequisites: 'Inspection report',
       minutes: 'Discussed the ladder near-miss.',
       decisions: 'Ladder register to be re-checked.',
@@ -1709,8 +1940,9 @@ describe('the committee schemas and this module agree', () => {
     expect(
       validateAgainstSchema(MEETING_SCHEMA, {
         kind: 'regular',
+        type: 'HSE Committee Meeting',
         heldOn: shift(-1),
-        agenda: 'x',
+        subject: 'x',
         startTime: '9pm',
       }).map((e) => e.field),
     ).toContain('startTime')

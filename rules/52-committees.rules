@@ -209,12 +209,38 @@
           return kind in ['regular', 'extraordinary'];
         }
 
+        // The six meeting CATEGORIES, spelled exactly as they are stored — spaces and
+        // capitals included. See MEETING_TYPES in packages/domain/src/committee.ts for
+        // why the stored value is the display string rather than a code.
+        //
+        // Worth saying plainly, because it is the failure mode this shape invites: a
+        // status or category a rule tests but a record never carries denies silently
+        // rather than erroring. So these six strings must stay byte-identical to
+        // MEETING_TYPES — a stray double space or a lower-case 'of' here does not
+        // produce an error anywhere, it produces a meeting that cannot be written and
+        // a client that reports "insufficient permissions".
+        //
+        // This sits on the create AND the update branch, via isValidMeeting. A stored
+        // meeting with no `type`, or with a seventh category, is therefore not merely
+        // mislabelled — it is unwritable through the client path until it is corrected.
+        function isKnownMeetingType(type) {
+          return type in [
+            'HSE Committee Meeting',
+            'Risk Assessment Review',
+            'Policy Review',
+            'Emergency Planning',
+            'Management of Change',
+            'Management Review'
+          ];
+        }
+
         // `heldOn` is the date every cadence calculation measures from, and
         // `attendance` is what quorum is counted over. Neither may be absent or the
         // wrong type, because both are read by code that has no sensible answer for
         // a missing value.
         function isValidMeeting(data) {
           return isKnownMeetingKind(data.kind)
+            && isKnownMeetingType(data.type)
             && isKnownMeetingStatus(data.status)
             && data.heldOn is string
             && data.attendance is list
@@ -224,7 +250,7 @@
         // ── The check that makes the encryption declaration true here ─────────
         //
         // `minutes` and `decisions` are declared encrypted:general, and the browser
-        // seals them before they are sent (committee-meeting-form.tsx). A field
+        // seals them before they are sent (committee-meetings.tsx). A field
         // marked encrypted that arrives as plaintext is the worst available
         // outcome: a promise of protection that was never kept, with nothing to
         // reveal it. The server layer refuses it via validateSealedRecord; this is

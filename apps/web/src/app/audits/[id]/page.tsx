@@ -90,7 +90,8 @@ export default async function AuditPage({ params }: { params: Promise<{ id: stri
         <p className="mt-2 text-sm text-ink-600">
           {AUDIT_TYPE_LABELS[audit.auditType as AuditType] ?? audit.auditType} · {audit.standard} ·{' '}
           {audit.region} / {audit.entity}
-          {audit.departmentOrArea ? ` · ${audit.departmentOrArea}` : ''}
+          {/* The reference's three matrix columns, joined for the header line. */}
+          {[audit.dept, audit.area, audit.aspect].filter((v) => v).join(' · ') ? ` · ${[audit.dept, audit.area, audit.aspect].filter((v) => v).join(' · ')}` : ''}
         </p>
         <p className="mt-2 text-sm text-ink-800">{audit.scopeStatement}</p>
         <p className="mt-2 text-xs text-ink-500">

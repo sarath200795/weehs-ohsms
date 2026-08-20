@@ -476,6 +476,21 @@ function buildInput(
 
     drillType,
     eventType: text(raw('eventType')) ?? 'Mock Drill',
+
+    // The scenario sub-types. Both are conditionally visible, so `raw` already drops
+    // a stored fire source when the scenario is changed away from Fire Emergency —
+    // the same "stale, not an assertion" rule the header states. An explicitly
+    // submitted one survives so validateDrill can refuse it.
+    fireSource: text(raw('fireSource')) ?? '',
+    medicalIncidentType: text(raw('medicalIncidentType')) ?? '',
+
+    // The grade the site filed, and the protocol score. Empty / null until the drill
+    // has happened; validateDrill starts requiring the grade the moment a conducted
+    // date appears. Written on EVERY record, never omitted — rules/51-drills.rules
+    // reads them, and a rule reading a field a record does not carry denies.
+    outcome: text(raw('outcome')) ?? '',
+    score: count(raw('score')),
+
     plannedDate: text(raw('plannedDate')),
     conductedDate: text(raw('conductedDate')),
 

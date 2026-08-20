@@ -35,7 +35,7 @@ import type { StageActionState } from '@/app/_actions/stage-state'
 // without JavaScript. The exception is the MEETING form, which cannot be a server
 // action: its minutes must be encrypted in the browser before they leave it, and a
 // server action's payload is a form the server reads. That form posts to
-// /api/committees/[id]/meetings instead. See committee-meeting-form.tsx.
+// /api/committees/[id]/meetings instead. See committee-meetings.tsx.
 //
 // This file exports only async functions. The state shapes and the FormData reader live
 // in ./form-state — a 'use server' module may not export anything else.

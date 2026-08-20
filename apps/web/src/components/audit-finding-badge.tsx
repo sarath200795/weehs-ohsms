@@ -14,9 +14,9 @@ import {
 // ── Colour never carries meaning on its own ──────────────────────────────────
 //
 // Every badge here states its meaning in words. A red-green colourblind reader
-// cannot distinguish "major nonconformity" from "conforming" by hue, and this is
-// the list that decides whether an organisation's certificate is at risk. Same
-// rule as DUE_LEVEL_LABELS in equipment.ts, and the reason it exists.
+// cannot distinguish "Major NC" from "Observation" by hue, and this is the list
+// that decides whether an organisation's certificate is at risk. Same rule as
+// DUE_LEVEL_LABELS in equipment.ts, and the reason it exists.
 //
 // The reference implementation carried four separate colour maps for finding type
 // — one in InternalAudit.jsx, one in FindingsRegister.jsx, one in CapaRegister.jsx
@@ -25,21 +25,24 @@ import {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Type colours.
+ * Type colours, keyed by the reference's stored values.
  *
- * A conformity is deliberately given the "low severity" colour rather than a
- * neutral grey: recording that a clause was met is a positive result and reads as
- * one. An unrecognised type falls through to muted with the raw value shown,
- * because a finding whose type nothing recognises is a finding whose grade cannot
- * be established — and quietly styling it as conforming would be the reassuring
- * answer this codebase avoids.
+ * The severity ramp is used rather than the reference's own hues so that finding
+ * grade and incident severity read on one scale. Ordering follows the reference's
+ * tone map (Major=red, Minor=amber, OFI=blue, Observation=slate): an OFI is a
+ * suggestion where nothing is wrong, so it takes the muted end, and an Observation
+ * — a drift towards a nonconformity — takes medium.
+ *
+ * An unrecognised type falls through to muted with the raw value shown, because a
+ * finding whose type nothing recognises is a finding whose grade cannot be
+ * established, and quietly styling it as harmless would be the reassuring answer
+ * this codebase avoids.
  */
 const TYPE_COLOUR: Readonly<Record<string, string>> = {
-  conformity: 'var(--color-severity-low)',
-  opportunity_for_improvement: 'var(--color-ink-muted)',
-  observation: 'var(--color-severity-medium)',
-  minor_nc: 'var(--color-severity-high)',
-  major_nc: 'var(--color-severity-critical)',
+  Observation: 'var(--color-severity-medium)',
+  OFI: 'var(--color-ink-muted)',
+  'Minor NC': 'var(--color-severity-high)',
+  'Major NC': 'var(--color-severity-critical)',
 }
 
 /**

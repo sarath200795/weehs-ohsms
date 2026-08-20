@@ -14,7 +14,23 @@
 // reference implementation embedded an `actions[]` array with its own status
 // vocabulary inside every meeting document, which is how it ended up with four
 // spellings of "closed" across the codebase. Meeting-raised actions belong to the
-// Action Tracker, not to a private array in this module.
+// Action Tracker, not to a private array in this module. This is the ONE part of the
+// reference this module does not reproduce, and it is a standing decision rather than
+// an omission: the reference's {'Open','In Progress','Closed'} is the only status
+// vocabulary it has, and re-introducing it here would give the platform a second,
+// per-module spelling of the same three states.
+//
+// ── What IS reproduced verbatim, and why the values look like labels ─────────
+//
+// `MEETING_TYPES` below holds the reference's six meeting categories as the exact
+// display strings it stores — 'HSE Committee Meeting', not 'hse_committee_meeting'.
+// That is a deliberate replication decision, not an oversight, and it is worth being
+// blunt about the cost: a value with spaces and capitals is fragile in a Firestore
+// rule literal, in a composite index and in any roll-up key, and it cannot be
+// relabelled by an org admin without changing what is stored. It is reproduced
+// because the reference's compliance calendar, its stored records and its printed
+// minutes all quote these exact strings, and a normalised copy would mean every
+// migrated record needs a mapping table — which is its own silent-default bug.
 //
 // What IS here is everything a schema cannot express:
 //
@@ -615,7 +631,46 @@ export interface AttendanceEntry {
   readonly present: boolean
   /** Why they were absent. Only meaningful when `present` is false. */
   readonly apology: string
+  /**
+   * Role or affiliation, as the printed roster's "Role / Affiliation" column shows it.
+   *
+   * The reference captures this per ATTENDEE rather than per roster row, and that is
+   * the reason it is here and not left to `CommitteeMember.designation`: a guest has
+   * no roster row, so without this an external contractor appears on the minutes as a
+   * bare name with no indication of who they are or who they work for. That is the
+   * column the paper record has always had and the one ours could not fill.
+   */
+  readonly role: string
+  /** Department or contracting company. Captured by the reference, printed by neither. */
+  readonly dept: string
 }
+
+/**
+ * What the reference stamps on an external attendee, verbatim.
+ *
+ * Its rows carry `userId: 'External'` as the sentinel every EXT badge tests. Ours has
+ * no `userId` on an attendance row — `memberId === null` already means "not on this
+ * committee" and is what `assessQuorum` counts as a guest — so the sentinel is
+ * expressed by these two values plus a null memberId rather than by a third field
+ * saying the same thing a different way.
+ */
+export const EXTERNAL_ATTENDEE_ROLE = 'External / Contractor'
+export const EXTERNAL_ATTENDEE_DEPT = 'N/A'
+
+/** One register line for somebody who is not on the committee. Present by definition. */
+export function externalAttendee(name: string): AttendanceEntry {
+  return {
+    memberId: null,
+    name: name.trim(),
+    present: true,
+    apology: '',
+    role: EXTERNAL_ATTENDEE_ROLE,
+    dept: EXTERNAL_ATTENDEE_DEPT,
+  }
+}
+
+export const isExternalAttendee = (entry: Pick<AttendanceEntry, 'memberId'>): boolean =>
+  entry.memberId === null
 
 export const QUORUM_SHORTFALL_CODES = ['no_roster', 'head_count', 'side', 'chair'] as const
 export type QuorumShortfallCode = (typeof QUORUM_SHORTFALL_CODES)[number]
@@ -866,6 +921,172 @@ export const MEETING_KIND_LABELS: Readonly<Record<MeetingKind, string>> = {
   extraordinary: 'Extraordinary meeting',
 }
 
+// ── The meeting CATEGORY, reproduced verbatim ────────────────────────────────
+
+/**
+ * What kind of business the meeting transacted. Labelled "Meeting Category".
+ *
+ * These are the reference implementation's six strings, stored exactly as written —
+ * spaces, capitals and all. See this file's header for why they are not normalised to
+ * codes and what that costs.
+ *
+ * ── This is a different axis from `kind`, and both are kept ──────────────────
+ *
+ * `kind` says whether a meeting was convened inside the normal cadence (regular) or
+ * outside it (extraordinary); the category says what was on the table. An Emergency
+ * Planning session convened the week after an incident is `extraordinary` AND
+ * 'Emergency Planning' — neither value can be derived from the other, and collapsing
+ * them would lose the distinction that decides whether a gap in the cadence was
+ * covered by a real cycle meeting or by a one-off.
+ *
+ * It is also a different axis from `status`. The reference has no record-level
+ * lifecycle at all, so there is nothing there for MEETING_STATUSES to replicate: a
+ * meeting record in the reference is created already complete because it is minutes,
+ * not a request. Ours keeps scheduled → held → minutes_circulated → closed, which is
+ * what makes `meetingHasHappened` able to refuse a diary entry as evidence of a
+ * consultation. Removing it to match an absence would delete the check, not port it.
+ */
+export const MEETING_TYPES = [
+  'HSE Committee Meeting',
+  'Risk Assessment Review',
+  'Policy Review',
+  'Emergency Planning',
+  'Management of Change',
+  'Management Review',
+] as const
+export type MeetingType = (typeof MEETING_TYPES)[number]
+
+/** What a new meeting starts as, exactly as the reference's form does. */
+export const DEFAULT_MEETING_TYPE: MeetingType = 'HSE Committee Meeting'
+
+export const isMeetingType = (value: unknown): value is MeetingType =>
+  typeof value === 'string' && (MEETING_TYPES as readonly string[]).includes(value)
+
+// ── The statutory calendar, per category ─────────────────────────────────────
+
+/**
+ * How often a SITE owes each category of meeting.
+ *
+ * ── Why this sits alongside the per-committee cadence and does not replace it ─
+ *
+ * `cadenceState` further down answers "is this standing committee meeting as often as
+ * it undertook to?" — measured from the last QUORATE meeting, per committee. This
+ * answers the reference's question instead: "has this site done its Policy Review this
+ * year?" — per category, across every committee at the site. The two are genuinely
+ * different obligations and neither subsumes the other: a site can hold twelve quorate
+ * HSE committee meetings and still never review its policy.
+ *
+ * ── One replicated quirk, stated rather than fixed ───────────────────────────
+ *
+ * 'Risk Assessment Review' is checked over the calendar YEAR like the other four but
+ * is labelled "Annual Requirement" where they say "Yearly Requirement". That is the
+ * reference's own wording (getFreqLabel in Consultation.jsx) and it is reproduced
+ * verbatim; the two words mean the same thing here and the difference is cosmetic.
+ * 'Management of Change' is deliberately absent: it is convened by an event, so
+ * flagging it as pending would put a row on the list that nothing can ever clear.
+ */
+export interface MeetingCadenceRequirement {
+  readonly type: MeetingType
+  /** The window it must fall inside. */
+  readonly period: 'month' | 'year'
+  /** The words the compliance calendar shows, e.g. "Monthly Requirement". */
+  readonly label: string
+}
+
+/**
+ * Order matters: it is the order the compliance calendar lists pending items in, and
+ * it is the reference's order — the monthly obligation first, then the four annual
+ * ones in the order it pushes them.
+ */
+export const MEETING_CADENCE_REQUIREMENTS: readonly MeetingCadenceRequirement[] = [
+  { type: 'HSE Committee Meeting', period: 'month', label: 'Monthly Requirement' },
+  { type: 'Management Review', period: 'year', label: 'Yearly Requirement' },
+  { type: 'Policy Review', period: 'year', label: 'Yearly Requirement' },
+  { type: 'Risk Assessment Review', period: 'year', label: 'Annual Requirement' },
+  { type: 'Emergency Planning', period: 'year', label: 'Yearly Requirement' },
+]
+
+export const meetingCadenceRequirement = (type: unknown): MeetingCadenceRequirement | null =>
+  MEETING_CADENCE_REQUIREMENTS.find((r) => r.type === type) ?? null
+
+/** January is 0, to match `Date#getMonth` and the calendar's own month cursor. */
+export const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+] as const
+
+/** `YYYY-MM-DD` split into a year and a zero-based month, or null if unreadable. */
+function yearMonthOf(date: unknown): { year: number; month: number } | null {
+  if (typeof date !== 'string') return null
+  const parts = date.split('-')
+  const year = Number(parts[0])
+  const month = Number(parts[1])
+  if (!Number.isInteger(year) || !Number.isInteger(month)) return null
+  if (month < 1 || month > 12) return null
+  return { year, month: month - 1 }
+}
+
+/**
+ * The categories a site still owes for the month on screen.
+ *
+ * ── Replicated as the reference wrote it, including what it does not check ───
+ *
+ * A meeting record of the right category dated inside the window clears the
+ * requirement. The reference does not ask whether that meeting was quorate, and it
+ * does not ask whether it actually happened or is merely in the diary. I think both
+ * are mistakes — a scheduled meeting nobody attends should not discharge a statutory
+ * review, and that is precisely the failure `meetingHasHappened` exists to catch on
+ * the other cadence — but the decision here was to replicate rather than improve, so
+ * this behaves as the reference does and says so out loud instead of quietly
+ * tightening it. Anyone who wants the stricter reading filters the list before
+ * calling.
+ *
+ * Withdrawn meetings ARE skipped. That is not a divergence: the reference hard-deletes
+ * a meeting, so a deleted one is simply not in the list it iterates. Ours soft-deletes,
+ * and letting a withdrawn record clear a requirement would make withdrawal a way to
+ * fabricate compliance.
+ */
+export function pendingMeetingTypes(
+  meetings: readonly Pick<Meeting, 'type' | 'heldOn' | 'deletedAt'>[],
+  month: number,
+  year: number,
+): MeetingType[] {
+  const held = meetings.filter((m) => m.deletedAt === null)
+
+  return MEETING_CADENCE_REQUIREMENTS.filter((requirement) => {
+    const satisfied = held.some((m) => {
+      if (m.type !== requirement.type) return false
+      const on = yearMonthOf(m.heldOn)
+      if (on === null || on.year !== year) return false
+      return requirement.period === 'year' || on.month === month
+    })
+    return !satisfied
+  }).map((r) => r.type)
+}
+
+/**
+ * The subject the reference pre-fills when somebody logs a pending meeting from the
+ * calendar: `HSE Committee Meeting _ March _ 2026`.
+ *
+ * The underscore separators are the reference's, kept because the string is what ends
+ * up stored on the record and printed on the minutes — changing it would make a
+ * migrated set of records and a newly logged one look like different systems.
+ */
+export function pendingMeetingSubject(type: MeetingType, month: number, year: number): string {
+  const name = MONTH_NAMES[month] ?? String(month + 1)
+  return `${type} _ ${name} _ ${year}`
+}
+
 export const MEETING_STATUSES = ['scheduled', 'held', 'minutes_circulated', 'closed'] as const
 export const MEETING_STATUS_LABELS: Readonly<Record<string, string>> = {
   scheduled: 'Scheduled',
@@ -889,11 +1110,22 @@ export interface Meeting extends BaseDocument, Staged {
   readonly entity: string
 
   readonly kind: MeetingKind
+  /** The reference's "Meeting Category", stored as one of MEETING_TYPES verbatim. */
+  readonly type: MeetingType
   readonly heldOn: CalendarDate
   /** `HH:MM`, 24-hour. Validated by the schema's pattern, not here. */
   readonly startTime: string
   readonly venue: string
-  readonly agenda: string
+  /**
+   * The one line that says what the meeting was about. Labelled
+   * "Subject / Primary Agenda", capped at 200 characters by the schema.
+   *
+   * Named `subject` because that is the reference's key and the register, the calendar
+   * tile and the printed header all quote it. It replaced a longer free-text `agenda`
+   * field: the reference's is a headline, not a numbered list, and the detail that used
+   * to go here belongs in `preRequisites` and `minutes`.
+   */
+  readonly subject: string
   /** What had to be prepared or reviewed beforehand. Plain, like the agenda. */
   readonly preRequisites: string
   /** Sealed. encrypted:general — minutes name people and record grievances. */
@@ -1443,6 +1675,18 @@ export function validateMeeting(
     errors.push({ field: 'kind', message: `Kind must be one of: ${MEETING_KINDS.join(', ')}.` })
   }
 
+  // Refused rather than defaulted. The category is what the compliance calendar counts
+  // meetings by, so a record carrying an unrecognised one is not merely mislabelled —
+  // it silently fails to discharge whichever statutory review it was actually held for.
+  if (blank(input.type)) {
+    errors.push({ field: 'type', message: 'Choose the meeting category.' })
+  } else if (!isMeetingType(input.type)) {
+    errors.push({
+      field: 'type',
+      message: `Meeting category must be one of: ${MEETING_TYPES.join(', ')}.`,
+    })
+  }
+
   const heldDay = dayNumber(input.heldOn)
   if (blank(input.heldOn)) {
     errors.push({ field: 'heldOn', message: 'When was the meeting held?' })
@@ -1523,6 +1767,14 @@ export function validateAttendance(entries: readonly AttendanceEntry[]): FieldEr
     if (typeof entry.name !== 'string' || entry.name.trim() === '') {
       errors.push({ field: `${at}.name`, message: 'An attendance row needs a name.' })
     }
+    // Free text, so only the type is checked — but checked, because these two are
+    // printed on the signed roster and a non-string here would render as "[object
+    // Object]" on a document somebody signs.
+    for (const key of ['role', 'dept'] as const) {
+      if (typeof entry[key] !== 'string') {
+        errors.push({ field: `${at}.${key}`, message: `${key} must be text.` })
+      }
+    }
     if (entry.memberId !== null && typeof entry.memberId !== 'string') {
       errors.push({
         field: `${at}.memberId`,
@@ -1561,6 +1813,16 @@ export function blankAttendance(
     name: member.name,
     present: false,
     apology: '',
+    // Seeded from the roster so the printed "Role / Affiliation" column is filled in
+    // for the people the committee already knows about, and falling back to the seat
+    // they hold when nobody recorded a job title. `dept` has nothing on a roster row to
+    // take from — it is captured for guests, and left blank for members until the org
+    // directory is wired in.
+    role:
+      (typeof member.designation === 'string' ? member.designation.trim() : '') ||
+      COMMITTEE_MEMBER_ROLE_LABELS[member.role] ||
+      'Member',
+    dept: '',
   }))
 }
 

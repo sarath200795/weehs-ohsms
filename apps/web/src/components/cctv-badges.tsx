@@ -5,6 +5,7 @@ import {
   FOOTAGE_AVAILABILITY_LABELS,
   FOOTAGE_REQUEST_STATUS_LABELS,
   OFFLINE_CAUSE_LABELS,
+  cameraDefectDefinition,
   type CameraHealth,
   type CameraRecordingState,
   type CameraStatus,
@@ -131,22 +132,32 @@ export function CheckDueClock({ state }: { readonly state: CheckDueState }) {
 /**
  * What a camera is actually doing, and what to go and fix.
  *
- * Three separate facts, rendered separately on purpose. "Offline" and "offline
- * because its recorder is down" send someone to two different places, and "online
- * but not recording" is invisible in any status count — which is why it gets its own
- * badge rather than being folded into the first.
+ * ── Why a dark camera gets three different chips ─────────────────────────────
+ *
+ * This is the reference's StatusChip, reproduced. "Offline" on its own invites
+ * the wrong conclusion: somebody reads a list of forty offline cameras and books
+ * forty callouts. So a camera dark because of something upstream says WHICH device
+ * to go and look at, and is toned differently from a real fault — critical for a
+ * device that is actually broken, medium for collateral damage.
+ *
+ * "Online but not recording" is invisible in any status count, which is why it
+ * gets its own badge rather than being folded into the first.
  */
 export function CameraHealthBadges({ health }: { readonly health: CameraHealth }) {
+  const blamed = health.blamedOn
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {health.working ? (
         <Badge tone={{ color: 'var(--color-severity-low)', filled: false }}>
           {health.reported === 'unknown' ? 'Not reported' : 'Online'}
         </Badge>
+      ) : blamed ? (
+        <Badge tone={{ color: 'var(--color-severity-medium)', filled: true }}>
+          Dark · {OFFLINE_CAUSE_LABELS[health.cause]} ({blamed.id})
+        </Badge>
       ) : (
         <Badge tone={{ color: 'var(--color-severity-critical)', filled: true }}>
-          Offline · {OFFLINE_CAUSE_LABELS[health.cause]}
-          {health.blamedRecorderId ? ` (${health.blamedRecorderId})` : ''}
+          Offline · {OFFLINE_CAUSE_LABELS.self}
         </Badge>
       )}
 
@@ -154,18 +165,20 @@ export function CameraHealthBadges({ health }: { readonly health: CameraHealth }
         <RecordingBadge recording={health.recording} />
       )}
 
-      {health.observedDefects.length > 0 && (
-        <Badge tone={{ color: 'var(--color-severity-medium)', filled: true }}>
-          {health.observedDefects.length}{' '}
-          {health.observedDefects.length === 1 ? 'fault' : 'faults'} seen
+      {health.observedDefects.map((code) => (
+        <Badge key={code} tone={{ color: 'var(--color-severity-medium)', filled: true }}>
+          {/* Named rather than counted. The reference showed a chip per defect and
+              it is the better call: "2 faults seen" tells a reader to open the
+              record, and "Blur" tells them who to send. */}
+          {cameraDefectDefinition(code)?.label ?? code}
         </Badge>
-      )}
+      ))}
 
       {health.orphan && (
         // A data fault, not a device fault — and it is worth surfacing because a
-        // camera with no recorder can never be part of the outage inference, so a
+        // camera with no DVR can never be part of the outage inference, so a
         // whole rack going dark would read as N separate camera failures.
-        <Badge tone={{ color: 'var(--color-severity-high)', filled: false }}>No recorder</Badge>
+        <Badge tone={{ color: 'var(--color-severity-high)', filled: false }}>No DVR</Badge>
       )}
     </div>
   )
@@ -182,16 +195,27 @@ export function RecordingBadge({ recording }: { readonly recording: CameraRecord
   return <Badge tone={RECORDING_TONE[recording]}>{CAMERA_RECORDING_LABELS[recording]}</Badge>
 }
 
+/**
+ * The camera's REPORTED status, on its own.
+ *
+ * Three tones for three values — there is no lifecycle here any more. The badge
+ * this replaced rendered a four-state repair cycle (in service / fault reported /
+ * under repair / decommissioned) that the reference module never had.
+ *
+ * `unknown` is drawn as a warning rather than as grey-and-ignorable: a camera
+ * nobody has heard from is not compliant, it is unaccounted for. It still counts
+ * as WORKING in the uptime figure (the reference's rule, so a newly added row does
+ * not tank the estate number), and the two facts are kept visibly apart.
+ */
 const STATUS_TONE: Readonly<Record<CameraStatus, Tone>> = {
-  in_service: { color: 'var(--color-severity-low)', filled: false },
-  fault_reported: { color: 'var(--color-severity-medium)', filled: true },
-  under_repair: { color: 'var(--color-severity-high)', filled: true },
-  decommissioned: { color: 'var(--color-ink-muted)', filled: false },
+  online: { color: 'var(--color-severity-low)', filled: false },
+  offline: { color: 'var(--color-severity-critical)', filled: true },
+  unknown: { color: 'var(--color-severity-high)', filled: false },
 }
 
 export function CameraStatusBadge({ status }: { readonly status: CameraStatus }) {
   return (
-    <Badge tone={STATUS_TONE[status] ?? STATUS_TONE.decommissioned}>
+    <Badge tone={STATUS_TONE[status] ?? STATUS_TONE.unknown}>
       {CAMERA_STATUS_LABELS[status] ?? status}
     </Badge>
   )

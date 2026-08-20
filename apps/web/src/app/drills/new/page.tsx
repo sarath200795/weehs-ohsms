@@ -59,7 +59,9 @@ export default async function NewDrillPage() {
           <p className="mt-1 text-sm text-ink-600">
             One scenario, at one site. The reference is assigned on save. Give a planned date to
             schedule it, or the date it happened to record one already run — a real emergency needs
-            only the latter.
+            only the latter. The outcome and the protocol score are asked for only once there is a
+            date it happened: a drill graded before it was run counts towards the site’s record
+            having proved nothing.
           </p>
         </div>
       </header>

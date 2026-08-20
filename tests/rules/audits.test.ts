@@ -73,7 +73,9 @@ const audit = (site: Site, uid: string, over: Record<string, unknown> = {}) => (
   clausesInScope: ['8.1', '9.2'],
   leadAuditor: 'Priya Nair',
   auditee: 'Ravi Kumar',
-  status: 'planned',
+  // The reference implementation's literal, replicated verbatim. The rules
+  // fragment pins create to exactly this string.
+  status: 'Planned',
   stageEnteredAt: NOW,
   stageHistory: [],
   ...over,
@@ -98,7 +100,7 @@ const finding = (
   auditId,
   refNo: 'IA-2026-014-F1',
   clauseRef: '8.1',
-  findingType: 'observation',
+  findingType: 'Observation',
   // Sealed in the browser under the general key.
   description: SEALED,
   evidence: SEALED,
@@ -207,7 +209,7 @@ describe('an audit must be judgeable', () => {
     // Arriving already closed would record that findings were raised, answered and
     // verified in one write.
     await assertFails(
-      setDoc(doc(db(asAdmin()), path('bad3')), audit(SITE_A, 'u1', { status: 'closed' })),
+      setDoc(doc(db(asAdmin()), path('bad3')), audit(SITE_A, 'u1', { status: 'Closed' })),
     )
   })
 
@@ -217,12 +219,36 @@ describe('an audit must be judgeable', () => {
     )
   })
 
+  // ── The test that catches the silent failure ───────────────────────────────
+  //
+  // The statuses are the reference implementation's display labels, stored
+  // verbatim, and `isKnownStage` is a hand-typed copy of them. A rule list that
+  // disagrees with what the domain writes does not error — it DENIES, with nothing
+  // in any log naming the cause. These two assert the disagreement in both
+  // directions: the lowercase vocabulary this module used to store is refused, and
+  // a casing near-miss of the current one is refused too.
+  it('refuses the lowercase statuses this module used to store', async () => {
+    for (const [i, old] of ['planned', 'fieldwork', 'response', 'verification', 'closed'].entries()) {
+      await assertFails(
+        setDoc(doc(db(asAdmin()), path(`stale${i}`)), audit(SITE_A, 'u1', { status: old })),
+      )
+    }
+  })
+
+  it('refuses a casing or spacing near-miss of a real status', async () => {
+    for (const [i, near] of ['planned', 'PLANNED', ' Planned', 'Submitted For Verification'].entries()) {
+      await assertFails(
+        setDoc(doc(db(asAdmin()), path(`near${i}`)), audit(SITE_A, 'u1', { status: near })),
+      )
+    }
+  })
+
   it('refuses one arriving with a pre-written stage trail', async () => {
     await assertFails(
       setDoc(
         doc(db(asAdmin()), path('bad5')),
         audit(SITE_A, 'u1', {
-          stageHistory: [{ from: 'planned', to: 'fieldwork', at: NOW, by: 'u1', reason: null }],
+          stageHistory: [{ from: 'Planned', to: 'Reported', at: NOW, by: 'u1', reason: null }],
         }),
       ),
     )
@@ -273,7 +299,7 @@ describe('an audit cannot renumber itself or move out of oversight', () => {
     await seed(path('a1'), audit(SITE_A, 'u9'))
     await assertSucceeds(
       updateDoc(doc(db(asSiteAdmin(SITE_A.siteId)), path('a1')), {
-        status: 'fieldwork',
+        status: 'Reported',
         updatedBy: 'u1',
       }),
     )
@@ -303,10 +329,16 @@ describe('an audit cannot renumber itself or move out of oversight', () => {
     await seed(
       path('a1'),
       audit(SITE_A, 'u9', {
-        status: 'response',
+        status: 'Submitted for Verification',
         stageHistory: [
-          { from: 'planned', to: 'fieldwork', at: NOW, by: 'u9', reason: null },
-          { from: 'fieldwork', to: 'response', at: NOW, by: 'u9', reason: null },
+          { from: 'Planned', to: 'Reported', at: NOW, by: 'u9', reason: null },
+          {
+            from: 'Reported',
+            to: 'Submitted for Verification',
+            at: NOW,
+            by: 'u9',
+            reason: null,
+          },
         ],
       }),
     )
@@ -383,6 +415,34 @@ describe('the sealed narrative must actually arrive sealed', () => {
   })
 })
 
+describe('the finding type vocabulary is the reference’s, exactly', () => {
+  // Same hazard as the statuses: `isKnownType` is a hand-typed copy of
+  // FINDING_TYPES, and a value the domain writes but the rule does not list is
+  // DENIED rather than reported.
+  it('refuses the snake_case types this module used to store', async () => {
+    for (const [i, old] of ['observation', 'minor_nc', 'major_nc', 'conformity'].entries()) {
+      await assertFails(
+        setDoc(
+          doc(db(asAdmin()), findingPath('a1', `stale${i}`)),
+          finding(SITE_A, 'u1', 'a1', { findingType: old }),
+        ),
+      )
+    }
+  })
+
+  it('accepts each of the four reference literals', async () => {
+    // 'Major NC' is absent: it needs a grading ground, which the next block covers.
+    for (const [i, type] of ['Observation', 'OFI', 'Minor NC'].entries()) {
+      await assertSucceeds(
+        setDoc(
+          doc(db(asAdmin()), findingPath('a1', `ok${i}`)),
+          finding(SITE_A, 'u1', 'a1', { findingType: type }),
+        ),
+      )
+    }
+  })
+})
+
 describe('a major nonconformity must be justifiable', () => {
   it('refuses a major NC with no stated ground', async () => {
     // An unjustifiable major finding is one the auditee overturns, and every later
@@ -390,7 +450,7 @@ describe('a major nonconformity must be justifiable', () => {
     await assertFails(
       setDoc(
         doc(db(asAdmin()), findingPath('a1', 'new4')),
-        finding(SITE_A, 'u1', 'a1', { findingType: 'major_nc' }),
+        finding(SITE_A, 'u1', 'a1', { findingType: 'Major NC' }),
       ),
     )
   })
@@ -399,18 +459,18 @@ describe('a major nonconformity must be justifiable', () => {
     await assertSucceeds(
       setDoc(
         doc(db(asAdmin()), findingPath('a1', 'new5')),
-        finding(SITE_A, 'u1', 'a1', { findingType: 'major_nc', legalBreach: true }),
+        finding(SITE_A, 'u1', 'a1', { findingType: 'Major NC', legalBreach: true }),
       ),
     )
   })
 
-  it('refuses grading grounds on a conformity', async () => {
+  it('refuses grading grounds on an observation', async () => {
     // A record whose type and content disagree, and which one a trend chart believes
     // becomes a coin toss.
     await assertFails(
       setDoc(
         doc(db(asAdmin()), findingPath('a1', 'new6')),
-        finding(SITE_A, 'u1', 'a1', { findingType: 'conformity', legalBreach: true }),
+        finding(SITE_A, 'u1', 'a1', { findingType: 'Observation', legalBreach: true }),
       ),
     )
   })
@@ -469,7 +529,7 @@ describe('nobody verifies their own response', () => {
     await seed(
       findingPath('a1', 'f1'),
       finding(SITE_A, 'u9', 'a1', {
-        findingType: 'minor_nc',
+        findingType: 'Minor NC',
         respondedAt: NOW,
         respondedBy: 'u1',
       }),
@@ -487,7 +547,7 @@ describe('nobody verifies their own response', () => {
     await seed(
       findingPath('a1', 'f1'),
       finding(SITE_A, 'u9', 'a1', {
-        findingType: 'minor_nc',
+        findingType: 'Minor NC',
         respondedAt: NOW,
         respondedBy: 'u7',
       }),
@@ -507,7 +567,7 @@ describe('nobody verifies their own response', () => {
     await seed(
       findingPath('a1', 'f1'),
       finding(SITE_A, 'u9', 'a1', {
-        findingType: 'minor_nc',
+        findingType: 'Minor NC',
         respondedAt: NOW,
         respondedBy: 'u1',
       }),

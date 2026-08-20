@@ -1,50 +1,61 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// Training & Certification — the three schemas this module captures.
+// Training & Certifications — the five capture surfaces this module has.
 //
-// ── Why three schemas and not one ────────────────────────────────────────────
+// ── This file is a REPLICATION, not a design ─────────────────────────────────
 //
-// A course, a session and a certification record are three different things with
-// three different lifetimes. A course is a definition ("First Aid at Work, valid
-// 36 months"). A session is one delivery of it on one day at one site. A record is
-// one named person's certification, and it is the only one of the three that
-// expires. Folding them into one schema would mean every attendance row re-stating
-// the course's validity period, and the first time two rows disagreed there would
-// be no way to say which was right.
+// Every vocabulary below stores the reference implementation's literal value. That
+// includes the ones that look wrong at a glance:
 //
-// ── Where each one lives ─────────────────────────────────────────────────────
+//   · `category` stores its own visible label ('Fire Safety', 'LOTO', 'Work at
+//     Height') — spaces, capitals and all — rather than a slug.
+//   · `deliveryMode` and `mode` store lowercase discriminators ('module',
+//     'classroom', 'online', 'offline') on the same documents.
+//   · An assignment's stored status is 'assigned' | 'completed' | 'cancelled'; a
+//     request's is 'pending' | 'approved' | 'declined'. Two vocabularies, two
+//     collections, deliberately not merged.
 //
-// COURSES are org-level. A catalogue duplicated per site is exactly the
-// duplication this rebuild exists to remove, so the course schema has no `site`
-// field at all — unlike every other module's. `TrainingCourse.siteId` is null.
+// Storing a display label as a value is fragile — it is what a Firestore rule
+// compares against, what a composite index sorts on, and what an analytics rollup
+// keys by, so a copy-editing change to the form becomes a data migration. That cost
+// was raised and the decision to replicate verbatim was reaffirmed, so the labels
+// are the values and every consumer in this repo was changed to match rather than
+// the value being normalised here. See rules/55-training.rules and the rollup in
+// packages/domain/src/analytics.ts.
 //
-// SESSIONS and RECORDS are placed: a delivery happens somewhere, and a person is
-// employed somewhere, and both facts are what every scope decision resolves
-// through (see RecordTarget in rbac.ts).
+// ── Five surfaces, five schemas ──────────────────────────────────────────────
+//
+//   trainingCourses     — the catalogue.        Courses page, "Add course" modal.
+//   trainingSessions    — one sitting.          Sessions page, "Schedule session".
+//   trainingRecords     — one person's cert.    Records page, "Log training".
+//   trainingAssignments — the LMS chase.        Admin Workspace, "Assign training".
+//   trainingRequests    — a place on a sitting. My Learning, "Request a place".
+//
+// The registry entry in modules.ts stays one `training` module — one nav tile, one
+// permission resource — which is the right granularity for a person. It is not the
+// right granularity for a schema: an org customising what a session captures must
+// not thereby be editing what a certificate captures.
 //
 // ── Which fields are encrypted, and why exactly these ────────────────────────
 //
-// The split follows the same rule as the injury schema in schema-defaults.ts:
-// anything a list filters, sorts or aggregates on must stay plain, because an
-// encrypted value is opaque to the datastore.
+// Anything a list filters, sorts or aggregates on must stay plain, because an
+// encrypted value is opaque to the datastore. So the course identity, the completion
+// date and the derived expiry date are plain — that is what makes "who expires
+// within 30 days" a server-side query rather than a browser decrypting the whole
+// register.
 //
-// So the COURSE IDENTITY, the OUTCOME and the EXPIRY DATE are plain. That is not
-// a concession — it is the whole point. "Who is certified, who expires within 60
-// days, who is overdue" is a query, computed server-side over those three fields
-// and nothing else. Sealing `expiresOn` would mean every compliance figure in the
-// platform had to be assembled in a browser after decrypting every record, which
-// in practice means it would not be assembled at all.
+// `employeeName` and the record's free-text `notes` are sealed under the GENERAL key
+// class, carried over from the previous `personName`/`notes` markings unchanged. A
+// competency is personal data, not health data, and the general key is wrapped to
+// every role — so sealing does not hide a colleague's name from a colleague who may
+// already read the row. What it does is keep the register unreadable to anyone
+// holding the database without holding a member's passphrase.
 //
-// The PERSON'S IDENTITY is sealed: `personName`, `personId`, `certificateNo` and
-// the free-text note. `personId` additionally carries a blind index so exact-match
-// lookup still works — see packages/crypto/src/blind-index.ts and the write path in
-// apps/web/src/components/training-record-panel.tsx.
-//
-// Sealed under the GENERAL key class, not medical. A competency is personal data,
-// not health data, and the general key is wrapped to every role — so sealing here
-// does not hide a colleague's name from another colleague who may already read the
-// row. What it does is keep the register unreadable to anyone holding the database
-// without holding a member's passphrase. Stating that plainly matters: reading the
-// badge on the form as access control would be a mistake.
+// `employeeUid` is deliberately PLAIN, and that is a change from the sealed,
+// blind-indexed `personId` it replaces. It is not a person's identity document; it
+// is a foreign key to a member record, and rules/55-training.rules compares it to
+// `request.auth.uid` so somebody can check whether their own certification has
+// lapsed. A sealed value cannot be compared in a rule, so sealing it would make that
+// clause dead — which is exactly the silent-denial failure this rebuild is fixing.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import type { FieldDefinition, GranularityConfig, ModuleSchema } from '../schema'
@@ -85,225 +96,251 @@ const f = (
 // `no-circular` in .dependency-cruiser.cjs is an error, not a warning.
 
 /**
- * Why a course exists — its PURPOSE, not its subject.
+ * What a course is about. Fourteen values, stored as the visible label.
  *
- * The reference implementation carried a single 14-value `category` list that mixed
- * the two ("Induction", "Statutory" and "Refresher" sat beside "Fire Safety" and
- * "LOTO"). That reads fine on a form and falls apart on a report: a fire-safety
- * refresher has to be filed under one of them, so the org loses the ability to ask
- * either "how much statutory training are we short of" or "how is our fire cover
- * training". Splitting purpose from subject costs one field and answers both.
+ * Verbatim from COURSE_CATEGORIES in the reference's lib/firestore.js, in its order.
+ * 'LOTO' is the reference's spelling and stays that way; expanding it to
+ * 'Lockout / Tagout' would read better and would silently orphan every stored row.
  *
- * `Statutory / Regulatory` matters most: it is the only purpose whose absence is an
- * offence rather than a shortfall, and a compliance report has to say which gaps
- * are which.
+ * The list mixes two axes — 'Induction', 'Statutory' and 'Refresher' say why a
+ * course is run, while 'Fire Safety' and 'Confined Space' say what it covers — so a
+ * fire-safety refresher has to be filed under one of them and the org loses the
+ * ability to ask the other question. That is a modelling mistake and it is
+ * replicated on purpose; splitting it was the previous implementation's improvement
+ * and the decision was to match the reference instead.
+ *
+ * The form defaults to 'Induction'; a blank on write falls back to 'Other'.
  */
-export const COURSE_TYPES = [
+export const COURSE_CATEGORIES = [
   'Induction',
-  'Statutory / Regulatory',
-  'Job-Specific Competency',
-  'Refresher',
-  'Toolbox Talk',
-  'Awareness',
-] as const
-
-/** What the course is about. The reference's subject list, kept as its own axis. */
-export const COURSE_TOPICS = [
   'Fire Safety',
   'First Aid',
   'Work at Height',
   'Electrical Safety',
-  'Lockout / Tagout',
+  'LOTO',
   'Chemical Handling',
   'Confined Space',
   'Emergency Response',
   'Manual Handling',
   'PPE',
-  'Machine Safety',
-  'Driving / MHE',
-  'Occupational Health',
-  'Environment',
+  'Statutory',
+  'Refresher',
   'Other',
 ] as const
 
-export const DELIVERY_MODES = [
-  'Classroom',
-  'On-the-Job',
-  'E-Learning',
-  'Virtual Classroom',
-  'External Provider',
-  'Practical Assessment',
-] as const
+export const DEFAULT_COURSE_CATEGORY = 'Induction'
+/** What an empty category becomes on write. */
+export const FALLBACK_COURSE_CATEGORY = 'Other'
 
 /**
- * Who a course is required for, by function rather than by platform role.
+ * How a course reaches a learner. The stored values are the discriminators.
  *
- * NOT `ROLES` from rbac.ts. Those are authorization roles — who may edit an
- * incident — and have nothing to do with which competencies a job needs. Reusing
- * them would tie "must hold a forklift licence" to "may delete records", which is
- * a coupling that would be discovered the first time somebody was promoted.
+ * Load-bearing, not decorative: only a `classroom` course can be scheduled as a
+ * session or requested by a learner. A `module` course is self-paced and always
+ * open, so it has nothing to schedule and nobody to admit.
  */
-export const REQUIRED_FOR_GROUPS = [
-  'All Employees',
-  'New Starters',
-  'Managers & Supervisors',
-  'HSE Team',
-  'First Aiders',
-  'Fire Marshals',
-  'Emergency Response Team',
-  'Contractors',
-] as const
+export const DELIVERY_MODES = ['module', 'classroom'] as const
+export type DeliveryMode = (typeof DELIVERY_MODES)[number]
 
-/** Job functions, for the competency matrix. Org-customisable through Settings. */
-export const JOB_FUNCTIONS = [
-  'Production Operator',
-  'Maintenance Technician',
-  'Electrician',
-  'Forklift / MHE Operator',
-  'Driver',
-  'Warehouse / Logistics',
-  'Housekeeping',
-  'Security',
-  'Laboratory',
-  'Office / Administration',
-  'Working at Height',
-  'Confined Space Entrant',
-  'Hot Work Operative',
-] as const
+export const DELIVERY_MODE_LABELS: Readonly<Record<DeliveryMode, string>> = {
+  module: 'Module-based',
+  classroom: 'Classroom session',
+}
+
+export const DELIVERY_MODE_HINTS: Readonly<Record<DeliveryMode, string>> = {
+  module: 'Self-paced material an employee completes on their own.',
+  classroom: 'Runs at a set time, online or at a site.',
+}
+
+export const DEFAULT_DELIVERY_MODE: DeliveryMode = 'module'
+
+/** Where a sitting happens. */
+export const SESSION_MODES = ['online', 'offline'] as const
+export type SessionMode = (typeof SESSION_MODES)[number]
+
+export const SESSION_MODE_LABELS: Readonly<Record<SessionMode, string>> = {
+  online: 'Online',
+  offline: 'In person',
+}
+
+export const DEFAULT_SESSION_MODE: SessionMode = 'online'
 
 /**
- * What happened to one person on one course.
+ * Who an assignment campaign targets.
  *
- * `Attended (not assessed)` exists because a toolbox talk has no assessment and
- * collapsing it into `Passed` would claim a competency nobody tested. It is treated
- * as certified only when the course itself declares no pass mark — see
- * `certificationState` in training.ts.
+ * Stored on every assignment document as `groupMode`, so the Admin Workspace can
+ * group a batch back into one campaign. The chosen VALUE is not stored raw — it is
+ * rendered into `groupLabel` ("Department: Safety", "Site: Milton Keynes").
  */
-export const TRAINING_OUTCOMES = [
-  'Passed',
-  'Failed',
-  'Attended (not assessed)',
-  'Did not attend',
-  'Withdrawn',
-] as const
+export const ASSIGNMENT_GROUP_MODES = ['department', 'site', 'entity', 'region', 'people'] as const
+export type AssignmentGroupMode = (typeof ASSIGNMENT_GROUP_MODES)[number]
 
-export const PERSON_KINDS = ['Employee', 'Contractor', 'Agency', 'Visitor'] as const
+export const ASSIGNMENT_GROUP_MODE_LABELS: Readonly<Record<AssignmentGroupMode, string>> = {
+  department: 'Everyone in a department',
+  site: 'Everyone at a site',
+  entity: 'Everyone in an entity',
+  region: 'Everyone in a region',
+  people: 'Specific employees',
+}
+
+export const DEFAULT_ASSIGNMENT_GROUP_MODE: AssignmentGroupMode = 'department'
+
+/** What an individual selection is labelled as, when no group was used. */
+export const INDIVIDUAL_SELECTION_LABEL = 'Individual selection'
+
+/**
+ * The ONLY three values `trainingAssignments.status` ever holds.
+ *
+ * Stored, not derived. The urgency an admin actually works from — open, due soon,
+ * overdue — is computed from `dueDate` and never written; see ASSIGNMENT_URGENCY in
+ * training.ts. Conflating the two is what the previous single vocabulary did.
+ */
+export const ASSIGNMENT_STATUSES = ['assigned', 'completed', 'cancelled'] as const
+export type AssignmentStatus = (typeof ASSIGNMENT_STATUSES)[number]
+
+export const ASSIGNMENT_STATUS_LABELS: Readonly<Record<AssignmentStatus, string>> = {
+  assigned: 'Assigned',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+}
+
+/** The ONLY three values `trainingRequests.status` ever holds. */
+export const REQUEST_STATUSES = ['pending', 'approved', 'declined'] as const
+export type RequestStatus = (typeof REQUEST_STATUSES)[number]
+
+/** What an administrator sees on the Sessions page. */
+export const REQUEST_STATUS_LABELS: Readonly<Record<RequestStatus, string>> = {
+  pending: 'Pending',
+  approved: 'Approved',
+  declined: 'Declined',
+}
+
+/**
+ * What the LEARNER sees for the SAME stored value, in My Learning.
+ *
+ * Two label maps over one vocabulary, replicated as-is. An admin is deciding; a
+ * learner is waiting, and "Declined" reads as a judgement where "Not this time"
+ * reads as a queue. Only the label differs — the stored value is identical, which is
+ * what stops the two views disagreeing.
+ */
+export const REQUEST_STATUS_LEARNER_LABELS: Readonly<Record<RequestStatus, string>> = {
+  pending: 'Requested',
+  approved: 'Place confirmed',
+  declined: 'Not this time',
+}
+
+export const DEFAULT_REQUEST_STATUS: RequestStatus = 'pending'
+
+/**
+ * A record written by the learner rather than by a manager.
+ *
+ * The field is ABSENT when a manager logged it — the reference never wrote a
+ * 'manager' counterpart — so `loggedBy === 'self'` is the whole test and a missing
+ * field means "logged for them". Replicated including the asymmetry.
+ */
+export const SELF_LOGGED = 'self'
+
+/** Which report the Employee Status export card produces. */
+export const EXPORT_MODES = ['asof', 'range'] as const
+export type ExportMode = (typeof EXPORT_MODES)[number]
+
+export const EXPORT_MODE_LABELS: Readonly<Record<ExportMode, string>> = {
+  asof: 'Status as of a date',
+  range: 'Completions in a date range',
+}
 
 // ── Courses ──────────────────────────────────────────────────────────────────
+//
+// Labels are the reference's visible text. Where the reference wrote a trailing
+// " *" it is dropped here and `required: true` is set instead, because FieldLabel
+// renders the marker itself — the rendered label is character-for-character the
+// same. Where the reference wrote "(optional)" INTO the label it is kept verbatim,
+// because nothing in our form kit renders that and dropping it would change what a
+// person reads.
 
 export const COURSE_FIELDS: FieldDefinition[] = [
-  // The course code is the document id, so it is the natural key: a duplicate
-  // create fails instead of quietly producing a second catalogue entry that half
-  // the records point at. Same decision as a site's `code` and an asset's serial.
-  f('code', 'Course code', {
+  f('name', 'Course name', {
     required: true,
     order: 10,
-    group: 'Identity',
-    help: 'Short, permanent reference. It becomes the record id and cannot be changed later.',
-    validation: { maxLength: 40 },
-  }),
-  f('title', 'Course title', { required: true, order: 20, group: 'Identity', validation: { maxLength: 200 } }),
-  f('courseType', 'Type of training', {
-    type: 'select',
-    required: true,
-    order: 30,
-    group: 'Identity',
-    options: [...COURSE_TYPES],
-    help: 'Why it is run. The subject is recorded separately.',
-  }),
-  f('topic', 'Subject', {
-    type: 'select',
-    order: 40,
-    group: 'Identity',
-    options: [...COURSE_TOPICS],
-  }),
-  f('deliveryMode', 'How it is delivered', {
-    type: 'select',
-    order: 50,
-    group: 'Identity',
-    options: [...DELIVERY_MODES],
-  }),
-  f('awardingBody', 'Awarding body or provider', {
-    order: 55,
-    group: 'Identity',
+    group: 'Course',
+    help: 'e.g. Fire Safety Awareness',
     validation: { maxLength: 200 },
   }),
-
-  // ── Validity: the field the whole module turns on ─────────────────────────
-  //
-  // Blank means the certification does not expire. Zero does NOT — a validity of
-  // zero months would expire a certificate on the day it was issued, which is
-  // never what anyone means, so validateTrainingCourse refuses it rather than
-  // treating it as a synonym for blank.
-  f('validityMonths', 'Certificate valid for (months)', {
-    type: 'number',
-    order: 60,
-    group: 'Validity',
-    validation: { min: 1, max: 600 },
-    help:
-      'Leave blank if the certification never expires. Every record created from this ' +
-      'course takes its expiry date from this number and keeps it, so changing it later ' +
-      'does not move an existing certificate.',
+  f('category', 'Category', {
+    type: 'select',
+    order: 20,
+    group: 'Course',
+    options: [...COURSE_CATEGORIES],
   }),
-  f('refresherMonths', 'Refresher due after (months)', {
+  // Zero means "never expires" here, which is the reference's meaning and the
+  // opposite of what the previous implementation enforced. It collapses two
+  // different facts — nobody has said, and somebody said zero — onto one value, and
+  // it is replicated rather than fixed. See `validityPeriodOf` in training.ts.
+  f('validityMonths', 'Validity (months)', {
     type: 'number',
-    order: 70,
-    group: 'Validity',
-    validation: { min: 1, max: 600 },
-    help:
-      'When the refresher should be taken — normally a little before the certificate ' +
-      'lapses. Leave blank to be prompted only at expiry.',
+    order: 30,
+    group: 'Course',
+    validation: { min: 0, max: 120 },
+    help: '0 = certification never expires',
   }),
-  f('passMark', 'Pass mark (%)', {
-    type: 'number',
-    order: 80,
-    group: 'Validity',
-    validation: { min: 0, max: 100 },
-    help: 'Leave blank for a course with no assessment, such as a toolbox talk.',
+  // Rendered as two large selectable cards rather than a dropdown. The schema type
+  // is `select` because our field-type set has no radio-card type; the option VALUES
+  // are what matters and they are exact.
+  f('deliveryMode', 'How is it delivered?', {
+    type: 'select',
+    order: 40,
+    group: 'Course',
+    options: [...DELIVERY_MODES],
+    help: 'Only a classroom course can be scheduled as a session or requested by a learner.',
   }),
-
-  // ── Who needs it ─────────────────────────────────────────────────────────
-  f('mandatory', 'Mandatory', {
+  f('mandatory', 'Mandatory for all employees', {
     type: 'boolean',
-    order: 90,
-    group: 'Who needs it',
-    help: 'A gap in a mandatory course is a compliance failure, not a development need.',
+    order: 50,
+    group: 'Course',
   }),
-  f('requiredForGroups', 'Required for', {
-    type: 'multiselect',
-    order: 100,
-    group: 'Who needs it',
-    options: [...REQUIRED_FOR_GROUPS],
-  }),
-  f('requiredForJobs', 'Required for these jobs', {
-    type: 'multiselect',
-    order: 110,
-    group: 'Who needs it',
-    options: [...JOB_FUNCTIONS],
-  }),
-
-  f('description', 'What it covers', {
+  f('description', 'Description (optional)', {
     type: 'textarea',
-    order: 120,
+    order: 60,
+    group: 'Course',
     validation: { maxLength: 4000 },
+  }),
+  // Image upload with a live preview of the card art. Without one the category
+  // supplies the fallback art, which is the other job `category` does.
+  f('thumbnail', 'Thumbnail (optional)', {
+    type: 'file',
+    order: 70,
+    group: 'Thumbnail',
+    help: 'Image up to 10 MB. Without one, the category art is used.',
+  }),
+  // A repeater of { id, type: 'link' | 'file', label, url, path, fileName, dataUrl }.
+  // Our field-type set has no repeater, so the schema declares the surface and the
+  // course form renders the add-row and the removable chips itself.
+  f('content', 'Learning material (optional)', {
+    type: 'file',
+    order: 80,
+    group: 'Learning material',
+    help: 'Files up to 10 MB. Link anything larger (videos, e-learning).',
   }),
 ]
 
 /**
  * Course granularity.
  *
- * `captureLevel` is required by GranularityConfig and is meaningless for a
- * catalogue that belongs to no location. 'site' is the least surprising value; it
- * is not read by anything in this module.
+ * `workflow` is EMPTY, and that is the replication. A reference course was live the
+ * moment it was saved — there was no draft, no retired, no stage control anywhere in
+ * the module. The previous implementation invented a draft|active|retired lifecycle
+ * that no write path ever advanced, so every course sat at 'draft' for ever and the
+ * competency matrix returned no requirements for anybody. Removing it removes the
+ * bug with it.
  *
- * The workflow is a genuine lifecycle: a course is drafted, made available, and
- * eventually retired when the standard behind it changes. Retiring is NOT a delete
- * — the records already issued under it must still resolve their course title.
+ * `captureLevel` is required by GranularityConfig and is meaningless for a catalogue
+ * that belongs to no location. 'site' is the least surprising value; nothing in this
+ * module reads it.
  */
 export const COURSE_GRANULARITY: GranularityConfig = {
   captureLevel: 'site',
-  classifications: [...COURSE_TYPES],
-  workflow: ['draft', 'active', 'retired'],
+  classifications: [...COURSE_CATEGORIES],
+  workflow: [],
   slaDays: {},
   numbering: { prefix: 'CRS', scope: 'org', reset: 'never' },
 }
@@ -311,69 +348,88 @@ export const COURSE_GRANULARITY: GranularityConfig = {
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
 export const SESSION_FIELDS: FieldDefinition[] = [
-  // Declared as `text`, upgraded to a closed `select` at request time by
+  // Declared as `text` and upgraded to a closed `select` at request time by
   // `withCatalogueOptions` in training.ts, because the choices are the org's own
-  // course codes and a shipped schema cannot know them. It stays text while the
+  // classroom courses and a shipped schema cannot know them. It stays text while the
   // catalogue is empty, so the module is usable on the day it is switched on.
-  f('courseCode', 'Course', {
+  f('courseId', 'Course', {
     required: true,
     order: 10,
-    group: 'Delivery',
-    help: 'The course from the catalogue that this session delivers.',
-    validation: { maxLength: 40 },
+    group: 'Session',
+    help: 'Only courses set to “Classroom session” can be scheduled.',
+    validation: { maxLength: 120 },
   }),
-  f('heldOn', 'Date delivered', {
-    type: 'date',
+  f('mode', 'Where does it run?', {
+    type: 'select',
     required: true,
     order: 20,
-    group: 'Delivery',
-    help: 'Every certificate issued from this session dates its expiry from here.',
+    group: 'Session',
+    options: [...SESSION_MODES],
   }),
-  f('siteId', 'Site', { type: 'site', required: true, order: 30, group: 'Delivery' }),
-  f('venue', 'Where', { order: 40, group: 'Delivery', validation: { maxLength: 200 } }),
-  f('deliveryMode', 'How it was delivered', {
-    type: 'select',
-    order: 50,
-    group: 'Delivery',
-    options: [...DELIVERY_MODES],
-  }),
-  f('durationHours', 'Duration (hours)', {
-    type: 'number',
-    order: 60,
-    group: 'Delivery',
-    validation: { min: 0, max: 100 },
-  }),
-
-  // Plain, deliberately. A trainer's name and their organisation are what an
-  // auditor checks a certificate against, they appear on the certificate itself,
-  // and they are a professional rather than a personal attribution. Sealing them
-  // would make the audit trail unreadable server-side and buy nothing.
-  f('trainerName', 'Trainer', {
+  // Required, but only while the mode is online. The write-cleaner blanks whichever
+  // field the other mode owns, so switching mode cannot leave a stale join link on a
+  // room booking or a room attached to a video call.
+  f('meetingLink', 'Meeting link', {
     required: true,
-    order: 70,
-    group: 'Trainer',
+    order: 30,
+    group: 'Session',
+    visibleWhen: { field: 'mode', in: ['online'] },
+    help: 'Teams, Meet or Zoom — employees join from here',
+    validation: { maxLength: 2000 },
+  }),
+  f('siteId', 'Site', {
+    type: 'site',
+    required: true,
+    order: 40,
+    group: 'Session',
+    visibleWhen: { field: 'mode', in: ['offline'] },
+  }),
+  f('room', 'Room (optional)', {
+    order: 50,
+    group: 'Session',
+    visibleWhen: { field: 'mode', in: ['offline'] },
+    help: 'e.g. Training Room 1',
     validation: { maxLength: 200 },
   }),
-  f('trainerOrg', 'Trainer’s organisation', {
+  // A WINDOW, not a point in time. It is what yields the derived upcoming | open |
+  // closed state; a single date could not express "running this week".
+  f('validFrom', 'Valid from', { type: 'date', required: true, order: 60, group: 'When' }),
+  f('validTo', 'Valid to', { type: 'date', required: true, order: 70, group: 'When' }),
+  f('trainerName', 'Trainer (optional)', {
     order: 80,
-    group: 'Trainer',
+    group: 'When',
     validation: { maxLength: 200 },
   }),
-
-  f('notes', 'Notes', { type: 'textarea', order: 90, validation: { maxLength: 4000 } }),
+  // Informational only — nothing enforces the cap against approved requests. That is
+  // the reference's behaviour and it is replicated; a seats field that does not
+  // limit seats is a promise the form does not keep, and it is called out here
+  // rather than quietly fixed.
+  f('seats', 'Seats (optional)', {
+    type: 'number',
+    order: 90,
+    group: 'When',
+    validation: { min: 0, max: 10000 },
+    help: '0 = no limit',
+  }),
+  f('notes', 'Notes (optional)', {
+    type: 'textarea',
+    order: 100,
+    validation: { maxLength: 4000 },
+  }),
 ]
 
 /**
  * Session granularity.
  *
- * `planned → delivered` is a real forward-only progression, and `cancelled` is
- * terminal. Unlike equipment there is no cycle here: a session that ran cannot
- * un-run, so this module can use the shared stage control if one is wired up later.
+ * `workflow` is empty for the same reason a course's is: the reference stored no
+ * status on a session at all. Where it sits in its window — upcoming, open, closed —
+ * is derived from `validFrom`/`validTo` on every read, so it cannot go stale and
+ * there is no nightly job to fail. See `sessionState` in training.ts.
  */
 export const SESSION_GRANULARITY: GranularityConfig = {
   captureLevel: 'site',
-  classifications: [...DELIVERY_MODES],
-  workflow: ['planned', 'delivered', 'cancelled'],
+  classifications: [...SESSION_MODES],
+  workflow: [],
   slaDays: {},
   numbering: { prefix: 'TRN', scope: 'site', reset: 'yearly' },
 }
@@ -381,108 +437,82 @@ export const SESSION_GRANULARITY: GranularityConfig = {
 // ── Training records ─────────────────────────────────────────────────────────
 
 export const TRAINING_RECORD_FIELDS: FieldDefinition[] = [
-  // ── Identity: sealed ──────────────────────────────────────────────────────
-  //
-  // A record links a NAMED PERSON to a competency. Left in the clear beside
-  // `courseCode` and `expiresOn` — both of which must stay plain for compliance to
-  // be computable at all — it reads as "Jane Okafor's confined-space certification
-  // lapsed in March", which is a statement about a colleague that the platform
-  // operator has no business being able to make.
-  f('personName', 'Person', {
+  f('courseId', 'Course', {
     required: true,
     order: 10,
-    group: 'Person',
-    sensitivity: 'encrypted:general',
-  }),
-  // Sealed AND blind-indexed. The competency matrix has to find every record for
-  // one employee, and a leaver's records have to be findable by the retention
-  // sweep — a record nothing can find is a record nothing can erase when the law
-  // says it must be. The digest gives exact-match lookup without readability; see
-  // packages/crypto/src/blind-index.ts for exactly what it leaks.
-  f('personId', 'Employee or contractor ID', {
-    order: 20,
-    group: 'Person',
-    sensitivity: 'encrypted:general',
-    help: 'Encrypted. Still searchable by exact match, for the matrix and for retention.',
-    validation: { maxLength: 60 },
-  }),
-  f('personKind', 'Employment', {
-    type: 'select',
-    order: 30,
-    group: 'Person',
-    options: [...PERSON_KINDS],
-  }),
-  // Plain, and worth being explicit about the cost. The competency matrix groups
-  // by job function — "which forklift operators are out of date" is the question
-  // the module exists to answer — and grouping needs a plaintext value. At a small
-  // site a job function can narrow the field to one or two people, so this is a
-  // real, accepted leak rather than an overlooked one. The individual's NAME and
-  // ID are still sealed, which is what stops the row naming anyone.
-  f('jobFunction', 'Job function', {
-    type: 'select',
-    order: 40,
-    group: 'Person',
-    options: [...JOB_FUNCTIONS],
-  }),
-  f('siteId', 'Site', { type: 'site', required: true, order: 50, group: 'Person' }),
-
-  // ── Certification: plain, because compliance is a query ───────────────────
-  f('courseCode', 'Course', {
-    required: true,
-    order: 60,
-    group: 'Certification',
-    validation: { maxLength: 40 },
-  }),
-  f('sessionId', 'From session', {
-    order: 70,
-    group: 'Certification',
-    help: 'Leave blank for a certification obtained elsewhere, such as one a new starter arrives with.',
-    validation: { maxLength: 80 },
-  }),
-  f('outcome', 'Outcome', {
-    type: 'select',
-    required: true,
-    order: 80,
-    group: 'Certification',
-    options: [...TRAINING_OUTCOMES],
-  }),
-  f('completedOn', 'Completed on', {
-    type: 'date',
-    order: 90,
-    group: 'Certification',
-    help: 'The expiry date is counted from this date plus the course’s validity period.',
-  }),
-  f('score', 'Score (%)', {
-    type: 'number',
-    order: 100,
-    group: 'Certification',
-    validation: { min: 0, max: 100 },
-  }),
-  // Plain and derived, never typed. Kept queryable because "who expires in the
-  // next 60 days" is an indexed range query over this field and nothing else — an
-  // encrypted expiry date would make the one report that prevents a silent lapse
-  // impossible to produce.
-  f('expiresOn', 'Expires on', {
-    type: 'date',
-    order: 110,
-    group: 'Certification',
-    help: 'Worked out from the completion date and the course’s validity. Blank means it does not expire.',
-  }),
-  // Sealed without a blind index: it is another handle on a named individual, and
-  // nothing in this module looks a record up by certificate number. If that need
-  // appears, index it then — an index nobody queries is leakage for free.
-  f('certificateNo', 'Certificate number', {
-    order: 120,
-    group: 'Certification',
-    sensitivity: 'encrypted:general',
+    group: 'Log training',
     validation: { maxLength: 120 },
   }),
-  // Free text about one person's competency — restrictions, assessor comments,
-  // reasons for a fail. Sealed for the same reason an incident narrative is.
-  f('notes', 'Notes', {
-    type: 'textarea',
-    order: 130,
+  // Capped at today on the form. A completion dated in the future is the one data
+  // error that makes a certification look BETTER than it is — the validity counts
+  // forward from a date that has not arrived.
+  f('completedOn', 'Completion date', {
+    type: 'date',
+    required: true,
+    order: 20,
+    group: 'Log training',
+    help: 'The expiry is worked out from this date plus the course’s validity.',
+  }),
+  // ── One submission, N documents ───────────────────────────────────────────
+  //
+  // The form picks several employees at once and writes ONE record per person, each
+  // carrying that person's own certification lifecycle. `employeeUid` is therefore
+  // singular on the stored document; the picker is a bespoke chip control in the
+  // record panel, not a plain select, and it offers only approved org members.
+  //
+  // Plain, and see the header: rules/55-training.rules compares it to
+  // `request.auth.uid` so a person can read their own record. A sealed value cannot
+  // be compared in a rule.
+  f('employeeUid', 'Employees', {
+    required: true,
+    order: 30,
+    group: 'Log training',
+    help: 'One record is written for each employee selected.',
+    validation: { maxLength: 128 },
+  }),
+  // Sealed. Derived from the chosen member rather than typed, so it is not rendered
+  // as an input — the record panel supplies it and seals it before the write. Its
+  // marking is carried over unchanged from the `personName` it replaces.
+  f('employeeName', 'Employee', {
+    order: 35,
+    group: 'Log training',
     sensitivity: 'encrypted:general',
+    validation: { maxLength: 200 },
+  }),
+  // ── Site scope: optional, and that has a cost worth naming ────────────────
+  //
+  // The reference's SiteScopePicker was optional at every level, and it is
+  // replicated optional. The consequence in our tree is not cosmetic:
+  // rules/55-training.rules gates a record read on
+  // canReachRecord(orgId, siteId, region, entity), so a record saved with no scope
+  // is reachable only by an org admin and by its own subject. That is a silent
+  // narrowing rather than an error, which is exactly the failure mode this rebuild
+  // was told to hunt for — so it is stated here and in the rules fragment.
+  f('region', 'Region', {
+    order: 40,
+    group: 'Site scope',
+    validation: { maxLength: 120 },
+  }),
+  f('entity', 'Entity', {
+    order: 50,
+    group: 'Site scope',
+    validation: { maxLength: 120 },
+  }),
+  f('siteId', 'Site', { type: 'site', order: 60, group: 'Site scope' }),
+  f('trainerName', 'Trainer (optional)', {
+    order: 70,
+    group: 'Log training',
+    help: 'e.g. Acme Fire Academy',
+    validation: { maxLength: 200 },
+  }),
+  // A single-line input in the reference, not a textarea. Sealed, carried over
+  // unchanged from the marking on the field it replaces: it is free text about one
+  // named person's competency.
+  f('notes', 'Notes (optional)', {
+    order: 80,
+    group: 'Log training',
+    sensitivity: 'encrypted:general',
+    help: 'e.g. Practical assessment passed',
     validation: { maxLength: 4000 },
   }),
 ]
@@ -490,17 +520,102 @@ export const TRAINING_RECORD_FIELDS: FieldDefinition[] = [
 /**
  * Record granularity.
  *
- * `superseded` is not a delete: when somebody re-sits a course the old certificate
- * stays, because an auditor asking "was this person certified in March 2025" needs
- * the certificate that was current then, not only the current one. `revoked` is
- * separate because a withdrawn competency is a different fact from a replaced one.
+ * `workflow` is empty because a reference record carried no status: whether the
+ * certification is valid, expiring, expired or non-expiring is derived from
+ * `expiresOn` on every read. A stored compliance flag needs a nightly job to stay
+ * true, and the morning that job fails every certificate in the org reports as in
+ * date — a silent failure that points the wrong way.
  */
 export const TRAINING_RECORD_GRANULARITY: GranularityConfig = {
   captureLevel: 'site',
-  classifications: [...TRAINING_OUTCOMES],
-  workflow: ['active', 'superseded', 'revoked'],
+  classifications: [...COURSE_CATEGORIES],
+  workflow: [],
   slaDays: {},
   numbering: { prefix: 'CERT', scope: 'org', reset: 'yearly' },
+}
+
+// ── Assignments (the LMS chase) ──────────────────────────────────────────────
+
+export const ASSIGNMENT_FIELDS: FieldDefinition[] = [
+  f('courseId', 'Course', {
+    required: true,
+    order: 10,
+    group: 'Assign training',
+    validation: { maxLength: 120 },
+  }),
+  f('groupMode', 'Assign to', {
+    type: 'select',
+    required: true,
+    order: 20,
+    group: 'Assign training',
+    options: [...ASSIGNMENT_GROUP_MODES],
+  }),
+  // The visible label switches with the mode — "Department *", "Site *", "Entity *",
+  // "Region *". One field, four labels, because it is one answer.
+  f('groupValue', 'Department / Site / Entity / Region', {
+    required: true,
+    order: 30,
+    group: 'Assign training',
+    visibleWhen: { field: 'groupMode', in: ['department', 'site', 'entity', 'region'] },
+    validation: { maxLength: 200 },
+  }),
+  f('employeeUids', 'Employees', {
+    required: true,
+    order: 40,
+    group: 'Assign training',
+    visibleWhen: { field: 'groupMode', in: ['people'] },
+  }),
+  // min = today on the form. It drives the derived urgency and nothing else; the
+  // stored status stays 'assigned' until somebody completes or cancels it.
+  f('dueDate', 'Due date', {
+    type: 'date',
+    required: true,
+    order: 50,
+    group: 'Assign training',
+  }),
+]
+
+/**
+ * Assignment granularity.
+ *
+ * This is the one training schema with a real stored workflow, and its stages are
+ * the reference's three literals in the reference's order. `cancelled` is an
+ * off-ramp rather than a step: a cancelled assignment is filtered out of the
+ * campaign register entirely.
+ */
+export const ASSIGNMENT_GRANULARITY: GranularityConfig = {
+  captureLevel: 'site',
+  classifications: [...ASSIGNMENT_GROUP_MODES],
+  workflow: [...ASSIGNMENT_STATUSES],
+  slaDays: {},
+  numbering: { prefix: 'ASN', scope: 'org', reset: 'yearly' },
+}
+
+// ── Requests for a place ─────────────────────────────────────────────────────
+
+/**
+ * There is no form here, and that is the surface.
+ *
+ * A learner presses "Request a place" on one sitting; everything else — the course,
+ * their name, their email, their site — is taken from the signed-in profile. The
+ * schema exists so the write path has one place that says what a request document
+ * is, and so the module id can be registered like the other four.
+ */
+export const REQUEST_FIELDS: FieldDefinition[] = [
+  f('sessionId', 'Session', {
+    required: true,
+    order: 10,
+    group: 'Request a place',
+    validation: { maxLength: 120 },
+  }),
+]
+
+export const REQUEST_GRANULARITY: GranularityConfig = {
+  captureLevel: 'site',
+  classifications: [],
+  workflow: [...REQUEST_STATUSES],
+  slaDays: {},
+  numbering: { prefix: 'REQ', scope: 'org', reset: 'yearly' },
 }
 
 // ── Assembly ─────────────────────────────────────────────────────────────────
@@ -520,17 +635,14 @@ const build = (
 
 /**
  * Module ids, which are also the keys these schemas are stored and looked up under
- * in the `moduleSchemas` collection.
- *
- * Three ids rather than one `training`, because an org customising what a session
- * captures must not also be editing what a certificate captures. The registry
- * entry in modules.ts stays a single `training` module — one nav tile, one
- * permission resource — and that is the right granularity for a user. It is not
- * the right granularity for a schema.
+ * in the `moduleSchemas` collection, and the Firestore collection names under
+ * `organizations/{orgId}/`.
  */
 export const COURSE_MODULE_ID = 'trainingCourses'
 export const SESSION_MODULE_ID = 'trainingSessions'
 export const TRAINING_RECORD_MODULE_ID = 'trainingRecords'
+export const ASSIGNMENT_MODULE_ID = 'trainingAssignments'
+export const REQUEST_MODULE_ID = 'trainingRequests'
 
 export const COURSE_SCHEMA: ModuleSchema = build(
   COURSE_MODULE_ID,
@@ -550,9 +662,23 @@ export const TRAINING_RECORD_SCHEMA: ModuleSchema = build(
   TRAINING_RECORD_FIELDS,
 )
 
-/** The three shipped schemas, keyed by module id, for registration and for tests. */
+export const ASSIGNMENT_SCHEMA: ModuleSchema = build(
+  ASSIGNMENT_MODULE_ID,
+  ASSIGNMENT_GRANULARITY,
+  ASSIGNMENT_FIELDS,
+)
+
+export const REQUEST_SCHEMA: ModuleSchema = build(
+  REQUEST_MODULE_ID,
+  REQUEST_GRANULARITY,
+  REQUEST_FIELDS,
+)
+
+/** The five shipped schemas, keyed by module id, for registration and for tests. */
 export const TRAINING_SCHEMAS: Readonly<Record<string, ModuleSchema>> = {
   [COURSE_MODULE_ID]: COURSE_SCHEMA,
   [SESSION_MODULE_ID]: SESSION_SCHEMA,
   [TRAINING_RECORD_MODULE_ID]: TRAINING_RECORD_SCHEMA,
+  [ASSIGNMENT_MODULE_ID]: ASSIGNMENT_SCHEMA,
+  [REQUEST_MODULE_ID]: REQUEST_SCHEMA,
 }

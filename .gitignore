@@ -32,3 +32,6 @@ Thumbs.db
 # Test artefacts
 playwright-report/
 test-results/
+
+# Names your specific cloud project — deployment config, not source.
+.firebaserc

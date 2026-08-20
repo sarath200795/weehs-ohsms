@@ -111,6 +111,11 @@ const meeting = (
   deletedAt: null,
   committeeId,
   kind: 'regular',
+  // The meeting CATEGORY, stored as the display string the reference stores. The rules
+  // fragment re-asserts these six strings as literals, so this fixture is also the
+  // check that the two spellings still match: a stray capital in either place denies
+  // the write silently rather than erroring.
+  type: 'HSE Committee Meeting',
   status: 'scheduled',
   heldOn: '2026-08-14',
   attendance: [{ uid: 'u9', present: true }],
@@ -471,6 +476,40 @@ describe('meetings carry their own placement and are checked against it', () => 
         meeting(SITE_A, 'u1', 'c1', { status: 'postponed' }),
       ),
     )
+  })
+
+  it('refuses an unknown meeting category, and a mis-spelled known one', async () => {
+    // The category decides which statutory review a meeting discharges, so a record
+    // carrying one nothing recognises is not mislabelled — it silently satisfies
+    // nothing. The second case is the one that matters here: the stored value IS the
+    // display string, so a lower-case word or a lost space is a different value.
+    for (const type of ['Toolbox Talk', 'policy_review', 'Policy review', null]) {
+      await assertFails(
+        setDoc(
+          doc(db(asAdmin()), meetingPath('c1', `m_type_${String(type)}`)),
+          meeting(SITE_A, 'u1', 'c1', { type }),
+        ),
+      )
+    }
+  })
+
+  it('accepts every category the domain declares', async () => {
+    const types = [
+      'HSE Committee Meeting',
+      'Risk Assessment Review',
+      'Policy Review',
+      'Emergency Planning',
+      'Management of Change',
+      'Management Review',
+    ]
+    for (const type of types) {
+      await assertSucceeds(
+        setDoc(
+          doc(db(asAdmin()), meetingPath('c1', `m_ok_${type.replace(/\s/g, '_')}`)),
+          meeting(SITE_A, 'u1', 'c1', { type }),
+        ),
+      )
+    }
   })
 
   it('refuses a meeting with no attendance list', async () => {

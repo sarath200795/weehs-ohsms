@@ -12,12 +12,13 @@ import { EMPTY_DRILL_FORM_STATE, type DrillFormState } from '@/app/drills/form-s
 //
 // ── There is no per-field markup in this file, and that is the point ──────────
 //
-// The scenario, the dates, the commander, the timings, the headcounts, the assembly
-// point and the debrief all come from the org's `drills` schema and are rendered by
-// SchemaForm — including the conditional visibility that hides the evacuation fields
-// for a lockdown scenario. Hand-writing them here is how the reference implementation
-// ended up with a 672-line recorder page per module and a shared form kit that one
-// module out of sixteen used.
+// The scenario and its sub-type, the dates, the commander, the timings, the
+// headcounts, the assembly point, the filed outcome, the score and the debrief all
+// come from the org's `drills` schema and are rendered by SchemaForm — including the
+// conditional visibility that hides the evacuation fields for a lockdown scenario and
+// shows the fire-source select for a fire drill and nothing else. Hand-writing them
+// here is how the reference implementation ended up with a 672-line recorder page per
+// module and a shared form kit that one module out of sixteen used.
 //
 // So this component owns only the parts a schema cannot express: the submit
 // affordance, the outcome banner, the server-error wiring, and the one explanation
@@ -84,13 +85,15 @@ export function DrillForm({
       <div className="clay-inset flex items-start gap-3 p-4 text-xs text-ink-600">
         <Scale size={16} className="mt-0.5 shrink-0 text-ink-500" aria-hidden />
         <p>
-          Whether the drill passed is worked out from what you record, not chosen: it passes only
-          if the building cleared inside its target time, everybody was accounted for, and the
+          The <strong>result</strong> is worked out from what you record, not chosen: it passes
+          only if the building cleared inside its target time, everybody was accounted for, and the
           assembly point was confirmed. <strong>Any one failure fails the drill</strong> — a
           building that emptied in ninety seconds with four people unaccounted for has not passed,
-          because the sweep did not happen. Leave the date it happened blank until it has; a drill
-          with only a planned date counts as scheduled, and once that date passes it counts as
-          missed.
+          because the sweep did not happen. The <strong>Outcome</strong> you pick is a separate
+          thing: it is the grade the site files, kept beside the computed result rather than
+          instead of it, and where the two disagree the programme list says so. Leave the date it
+          happened blank until it has; a drill with only a planned date counts as scheduled, and
+          once that date passes it counts as missed.
         </p>
       </div>
 

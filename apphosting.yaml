@@ -1,0 +1,99 @@
+# Firebase App Hosting — production runtime for apps/web.
+#
+# ── Why secrets are referenced, never written here ───────────────────────────
+#
+# This file is committed to a public repository. Every value below is either
+# non-sensitive or a POINTER into Cloud Secret Manager (`secret:`), which App
+# Hosting resolves at build or run time. Nothing here is a credential.
+#
+# The distinction that matters: NEXT_PUBLIC_* values are compiled into the
+# browser bundle and are public by definition — the Firebase web config is
+# designed to be, and is protected by Firestore rules rather than by secrecy.
+# Anything WITHOUT that prefix stays server-side, and the two must not be
+# confused: moving WEEHS_MASTER_SECRET under a NEXT_PUBLIC_ name would ship the
+# key that opens every sealed record to every visitor.
+
+runConfig:
+  # A safety system is read far more than it is written, and an incident report
+  # filed during an emergency must not wait on a cold start.
+  minInstances: 0
+  maxInstances: 4
+  concurrency: 80
+  cpu: 1
+  memoryMiB: 512
+
+env:
+  # ── Public: compiled into the browser bundle ───────────────────────────────
+  - variable: NEXT_PUBLIC_FIREBASE_API_KEY
+    secret: firebase-api-key
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN
+    value: REPLACE_ME.firebaseapp.com
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_PROJECT_ID
+    value: REPLACE_ME
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET
+    value: REPLACE_ME.firebasestorage.app
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID
+    value: REPLACE_ME
+    availability:
+      - BUILD
+      - RUNTIME
+
+  - variable: NEXT_PUBLIC_FIREBASE_APP_ID
+    value: REPLACE_ME
+    availability:
+      - BUILD
+      - RUNTIME
+
+  # Restrict this by HTTP referrer in the Cloud console. It is public by
+  # necessity — the Maps JS API reads it in the browser — so referrer
+  # restriction is the only thing standing between it and somebody else's bill.
+  - variable: NEXT_PUBLIC_GOOGLE_MAPS_API_KEY
+    secret: google-maps-api-key
+    availability:
+      - BUILD
+      - RUNTIME
+
+  # Emulators are a local-development affordance. Left true in production the
+  # app would try to reach 127.0.0.1 and fail to reach anything at all.
+  - variable: NEXT_PUBLIC_USE_EMULATORS
+    value: "false"
+    availability:
+      - BUILD
+      - RUNTIME
+
+  # ── Server-only ────────────────────────────────────────────────────────────
+  #
+  # RUNTIME only, deliberately. A secret marked BUILD is available to the build
+  # container and can end up in build output; this one has no business there.
+  #
+  # Losing it makes every sealed field permanently unreadable — a database
+  # restore returns the same ciphertext. Back it up somewhere other than the
+  # project it protects.
+  - variable: WEEHS_MASTER_SECRET
+    secret: weehs-master-secret
+    availability:
+      - RUNTIME
+
+  # Reporting timezone. "Overdue" is judged against the organisation's local
+  # date, not the server's, so a due date does not flip a day early or late.
+  - variable: DEFAULT_TIME_ZONE
+    value: Asia/Kolkata
+    availability:
+      - BUILD
+      - RUNTIME

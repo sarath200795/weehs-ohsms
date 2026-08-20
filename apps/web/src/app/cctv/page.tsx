@@ -7,16 +7,12 @@ import {
   Cctv,
   HardDrive,
   Plus,
+  Router,
   ServerCrash,
   VideoOff,
   type LucideIcon,
 } from 'lucide-react'
-import {
-  CameraHealthBadges,
-  CameraStatusBadge,
-  CheckDueBadge,
-  CheckDueClock,
-} from '@/components/cctv-badges'
+import { CameraHealthBadges, CheckDueBadge, CheckDueClock } from '@/components/cctv-badges'
 import { getPrincipal } from '@/server/session'
 import { listCameras } from '@/server/cctv'
 import {
@@ -29,7 +25,8 @@ import {
   canCreateCamera,
   canUpdateCamera,
   checkDueState,
-  presumedRecorderOutages,
+  presumedDvrOutages,
+  presumedSiteOutages,
   type Camera,
   type CameraHealth,
   type CheckDueLevel,
@@ -102,9 +99,11 @@ export default async function CctvPage() {
   // recorder whose cameras fell either side of a grouping read as several
   // independent faults. Same ordering rule the reference states for its cascade.
   const healths = cameraHealthList(cameras)
-  const outages = presumedRecorderOutages(cameras)
+  const outages = presumedDvrOutages(cameras)
+  const siteOutages = presumedSiteOutages(cameras)
   const summary = cameraEstateSummary(healths, outages)
   const healthByName = new Map(healths.map((h) => [h.name, h]))
+  const siteLabel = (siteId: string) => siteName.get(siteId) ?? siteId
 
   const dueCounts = summariseDue(cameras, dateAt)
   const canCreate = sites.some((site) => canCreateCamera(principal, targetOf(site)))
@@ -160,10 +159,15 @@ export default async function CctvPage() {
 
       {cameras.length > 0 && (
         <>
-          {outages.length > 0 && (
+          {(siteOutages.length > 0 || outages.length > 0) && (
             /* The one panel on the page that is raised rather than recessed: it is the
                finding the module exists to surface, and it has to out-rank the summary
-               tiles sitting under it. */
+               tiles sitting under it.
+
+               Site networks are listed FIRST and DVRs second, because that is the
+               order somebody should look in: a switch outage takes every recorder
+               under it with it, and fixing a DVR below one is work on a device that
+               is not broken. Same precedence the cause vocabulary carries. */
             <section
               className="card mt-6 p-5"
               style={{ borderLeft: '3px solid var(--color-severity-critical)' }}
@@ -178,22 +182,41 @@ export default async function CctvPage() {
                   className="shrink-0 text-[var(--color-severity-critical)]"
                   aria-hidden
                 />
-                {outages.length} {outages.length === 1 ? 'recorder' : 'recorders'} presumed down
+                {siteOutages.length + outages.length} upstream{' '}
+                {siteOutages.length + outages.length === 1 ? 'fault' : 'faults'} presumed
               </h2>
               <p className="mt-1 text-sm text-ink-600">
-                Every camera on {outages.length === 1 ? 'this recorder' : 'these recorders'} has gone
-                dark together, so the recorder is the likelier fault. Check{' '}
-                {outages.length === 1 ? 'it' : 'them'} before booking a visit per camera.
+                Cameras that went dark together share a cause. Check the device below before
+                booking a visit per camera — and start at the top of this list, because a site
+                network takes every recorder under it down with it.
               </p>
               <ul className="mt-3 space-y-1.5 text-sm">
-                {outages.map((outage, index) => (
+                {siteOutages.map((outage, index) => (
                   <li
-                    key={outage.recorderId}
-                    className="flex items-center gap-2"
+                    key={`site:${outage.siteId}`}
+                    className="flex flex-wrap items-center gap-2"
                     style={{ animation: `fadeInUp 300ms var(--ease-emil) ${index * 40}ms both` }}
                   >
+                    <Router size={15} className="shrink-0 text-ink-500" aria-hidden />
+                    <span>{siteLabel(outage.siteId)}</span>
+                    <span className="text-ink-600">
+                      — the site network, {outage.dvrs} recorders and {outage.cameras} cameras dark
+                      together
+                    </span>
+                  </li>
+                ))}
+                {outages.map((outage, index) => (
+                  <li
+                    key={`dvr:${outage.dvrId}`}
+                    className="flex flex-wrap items-center gap-2"
+                    style={{
+                      animation: `fadeInUp 300ms var(--ease-emil) ${
+                        (siteOutages.length + index) * 40
+                      }ms both`,
+                    }}
+                  >
                     <HardDrive size={15} className="shrink-0 text-ink-500" aria-hidden />
-                    <span className="font-mono text-xs">{outage.recorderId}</span>
+                    <span className="font-mono text-xs">{outage.dvrId}</span>
                     <span className="text-ink-600">
                       — {outage.cameras} {outage.cameras === 1 ? 'camera' : 'cameras'} dark
                     </span>
@@ -323,8 +346,8 @@ function CameraTable({
             <tr>
               <Th>Camera</Th>
               <Th>Site</Th>
-              <Th>Covers</Th>
-              <Th>Recorder</Th>
+              <Th>Location</Th>
+              <Th>DVR</Th>
               <Th>Health</Th>
               <Th>Next check</Th>
               <Th>
@@ -369,19 +392,16 @@ function CameraTable({
                       <span className="font-mono text-xs">{camera.name}</span>
                     </span>
                     <span className="mt-1 block text-xs text-ink-600">{camera.cameraType}</span>
-                    <span className="mt-1 block">
-                      <CameraStatusBadge status={camera.status} />
-                    </span>
+                    {/* No status chip here. The Health column already carries the
+                        reported status and what it is blamed on, which is the
+                        reference's single StatusChip; a second badge repeating the
+                        raw value would disagree with it on exactly the rows that
+                        matter — a camera reporting `offline` under a dead switch. */}
                   </Td>
                   <Td>{siteName.get(camera.siteId) ?? camera.siteId}</Td>
+                  <Td>{camera.location || '—'}</Td>
                   <Td>
-                    <span>{camera.coverageArea || '—'}</span>
-                    <span className="mt-1 block text-xs text-ink-600">
-                      {camera.locationDetail}
-                    </span>
-                  </Td>
-                  <Td>
-                    <span className="font-mono text-xs">{camera.recorderId || '—'}</span>
+                    <span className="font-mono text-xs">{camera.dvrId || '—'}</span>
                     <span className="mt-1 block text-xs text-ink-600">
                       keeps {camera.retentionDays} days
                     </span>

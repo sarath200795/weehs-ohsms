@@ -14,8 +14,10 @@ import {
 import {
   CadenceBadge,
   EvacuationTime,
+  FiledOutcomeBadge,
   OutcomeBadge,
   ScheduleBadge,
+  ScoreBadge,
 } from '@/components/drill-badges'
 import { getPrincipal } from '@/server/session'
 import { listDrills, type DrillProgramme } from '@/server/drills'
@@ -231,8 +233,16 @@ export default async function DrillsPage() {
       {stats && stats.total > 0 && (
         <>
           <section className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Tile label="Passed" value={stats.byOutcome.pass} />
-            <Tile label="Failed" value={stats.byOutcome.fail} />
+            <Tile label="Passed" value={stats.byOutcome.pass} hint="from the measurements" />
+            <Tile label="Failed" value={stats.byOutcome.fail} hint="from the measurements" />
+            {/* The filed grades, beside the derived ones rather than instead of them.
+                A programme where the two columns disagree is the finding: it means
+                drills are being graded on something other than what was measured. */}
+            <Tile
+              label="Filed as Fail"
+              value={stats.byRecordedOutcome['Fail'] ?? 0}
+              hint={`${stats.byRecordedOutcome['Pass with actions'] ?? 0} filed with actions`}
+            />
             <Tile label="Missed" value={stats.bySchedule.overdue} />
             <Tile
               label="Mean time to clear"
@@ -243,16 +253,23 @@ export default async function DrillsPage() {
                   : 'conducted drills only'
               }
             />
+            <Tile
+              label="Mean protocol score"
+              value={stats.meanScore === null ? '—' : `${stats.meanScore}%`}
+              hint={stats.meanScore === null ? 'nothing scored yet' : 'conducted drills only'}
+            />
           </section>
 
           <section className="mt-8">
             <SectionHeading icon={ClipboardList}>Records</SectionHeading>
             <p className="mt-1 text-xs text-ink-600">
-              Failed drills first, then missed ones. Pass and fail are worked out from the
-              measurements — they are not typed in.
+              Failed drills first, then missed ones. <strong>Result</strong> is worked out from the
+              measurements and is not typed in; <strong>Filed as</strong> is the grade the site
+              entered. They are kept as separate columns because they can disagree, and a drill
+              filed as a pass whose measurements failed is the row worth opening.
             </p>
             <div className="card mt-3 overflow-x-auto">
-              <table className="w-full min-w-[64rem] text-sm">
+              <table className="w-full min-w-[74rem] text-sm">
                 <thead className="bg-clay-100 text-left text-ink-700">
                   <tr>
                     <Th>Reference</Th>
@@ -262,6 +279,7 @@ export default async function DrillsPage() {
                     <Th>Time to clear</Th>
                     <Th>Accounted for</Th>
                     <Th>Result</Th>
+                    <Th>Filed as</Th>
                     <Th>
                       <span className="sr-only">Actions</span>
                     </Th>
@@ -333,6 +351,23 @@ export default async function DrillsPage() {
                         <OutcomeBadge outcome={summary.outcome} />
                       </Td>
                       <Td>
+                        <FiledOutcomeBadge
+                          outcome={summary.recordedOutcome}
+                          /* Only one direction is worth flagging. A drill filed as a
+                             failure whose measurements passed is a site being harder
+                             on itself than the numbers require, which needs no
+                             warning; a pass over failed measurements is the case the
+                             derived outcome exists to surface. */
+                          disagrees={
+                            summary.outcome.outcome === 'fail' &&
+                            summary.recordedOutcome.startsWith('Pass')
+                          }
+                        />
+                        <span className="mt-1 block">
+                          <ScoreBadge score={summary.score} />
+                        </span>
+                      </Td>
+                      <Td>
                         {/* Per row, because a Region Admin sees drills they can edit
                             beside ones they cannot — an entity grant crossing into
                             another region, for instance. */}
@@ -356,7 +391,7 @@ export default async function DrillsPage() {
         <div className="mt-8">
           <Empty
             title="No drill records yet"
-            body="Schedule a drill and it appears here with a planned date. Fill in the time to clear and the headcounts once it has happened, and the result is worked out from them."
+            body="Schedule a drill and it appears here with a planned date. Fill in the time to clear, the headcounts and the outcome once it has happened — the result column is worked out from the measurements, and the filed grade is the one you enter."
           />
         </div>
       )}

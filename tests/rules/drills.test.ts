@@ -74,6 +74,12 @@ const drill = (site: Site, uid: string, ref: string, over: Record<string, unknow
   ref,
   drillType: 'Fire Emergency',
   eventType: 'Mock Drill',
+  // The scenario sub-type and the filed grade, stored as the reference stores them:
+  // ids for the sub-types, and the display strings themselves for the outcome.
+  fireSource: 'electrical-panel',
+  medicalIncidentType: '',
+  outcome: 'Pass',
+  score: 92,
   plannedDate: '2026-09-01',
   conductedDate: null,
   incidentCommander: 'u9',
@@ -203,6 +209,61 @@ describe('the shape guarantees on a drill record', () => {
         doc(db(asAdmin()), path('bad3')),
         drill(SITE_A, 'u1', 'bad3', { status: 'cancelled' }),
       ),
+    )
+  })
+
+  it('refuses a filed grade the rule does not spell, and accepts all three that it does', async () => {
+    // The three literals are the reference's display labels used as stored values.
+    // The failure mode this test guards is quiet: a rule spelling a status no record
+    // carries DENIES rather than errors, so a drift between DRILL_RECORDED_OUTCOMES
+    // and the list in the rule presents as a save button that does nothing.
+    await assertFails(
+      setDoc(
+        doc(db(asAdmin()), path('bad5')),
+        drill(SITE_A, 'u1', 'bad5', { outcome: 'pass_with_actions' }),
+      ),
+    )
+    await assertFails(
+      setDoc(doc(db(asAdmin()), path('bad6')), drill(SITE_A, 'u1', 'bad6', { outcome: 'Passed' })),
+    )
+    for (const [i, outcome] of ['Pass', 'Pass with actions', 'Fail'].entries()) {
+      await assertSucceeds(
+        setDoc(doc(db(asAdmin()), path(`ok3${i}`)), drill(SITE_A, 'u1', `ok3${i}`, { outcome })),
+      )
+    }
+  })
+
+  it('accepts a drill with no grade at all — a planned one has none, and neither do legacy records', async () => {
+    // Read through `.get(..., '')` in the rule precisely so a record written before
+    // the field existed stays writable. A missing key is an evaluation error in the
+    // rules language, and an error denies.
+    await assertSucceeds(
+      setDoc(doc(db(asAdmin()), path('ok4')), drill(SITE_A, 'u1', 'ok4', { outcome: '' })),
+    )
+  })
+
+  it('refuses a sub-type spelled as its label, and one outside the list', async () => {
+    // The reference stores `flammable-liquid`, never 'Flammable Liquid / Fuel'.
+    await assertFails(
+      setDoc(
+        doc(db(asAdmin()), path('bad7')),
+        drill(SITE_A, 'u1', 'bad7', { fireSource: 'Flammable Liquid / Fuel' }),
+      ),
+    )
+    await assertFails(
+      setDoc(
+        doc(db(asAdmin()), path('bad8')),
+        drill(SITE_A, 'u1', 'bad8', { medicalIncidentType: 'stroke' }),
+      ),
+    )
+  })
+
+  it('refuses a protocol score outside 0–100', async () => {
+    await assertFails(
+      setDoc(doc(db(asAdmin()), path('bad9')), drill(SITE_A, 'u1', 'bad9', { score: 140 })),
+    )
+    await assertSucceeds(
+      setDoc(doc(db(asAdmin()), path('ok5')), drill(SITE_A, 'u1', 'ok5', { score: null })),
     )
   })
 

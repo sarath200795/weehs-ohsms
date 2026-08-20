@@ -113,6 +113,11 @@ const drill = (over: Partial<DrillSummary> = {}): DrillSummary => ({
   conductedDate: '2026-05-01',
   schedule: { state: 'conducted', daysUntilPlanned: null },
   outcome: { outcome: 'pass', criteria: [], failed: [] },
+  // The grade the site filed and the protocol score, distinct from the derived
+  // `outcome` above. Defaulted to "nothing filed" so the rollup assertions in this
+  // file keep measuring what they were written to measure.
+  recordedOutcome: '',
+  score: null,
   evacuationSeconds: null,
   targetSeconds: null,
   headcountVariance: null,
@@ -121,14 +126,11 @@ const drill = (over: Partial<DrillSummary> = {}): DrillSummary => ({
 })
 
 const requirement = (over: Partial<TrainingRequirementFact> = {}): TrainingRequirementFact => ({
-  personKey: 'bi_aaa',
-  courseCode: 'FIRE-01',
+  personKey: 'u-aaa',
+  courseId: 'FIRE-01',
   siteId: 'site-a',
-  jobFunction: 'Operator',
-  outcome: 'Passed',
+  category: 'Fire Safety',
   expiresOn: '2027-01-01',
-  validityMonths: 12,
-  refresherDueOn: null,
   ...over,
 })
 
@@ -151,6 +153,15 @@ const risk = (over: Partial<RiskSummary> = {}): RiskSummary => ({
   ...over,
 })
 
+// Documents still store this project's own vocabulary — draft | in_review |
+// approved | published | superseded, with `reviewDueDate`. The reference's set
+// (draft | active | under_review | archived) has NOT been adopted here yet: that
+// module's replication agent died mid-write and its half-finished changes were
+// reverted, so these assertions were restored to match what document.ts actually
+// declares. When documents is replicated, this block changes with it.
+//
+// `published` is IN_FORCE_STATUS, so it is what puts a document into the
+// compliance denominator below.
 const document = (over: Partial<ReviewableDocument> = {}): ReviewableDocument => ({
   status: 'published',
   effectiveDate: '2026-01-01',
@@ -163,10 +174,14 @@ const finding = (over: Partial<FindingSummary> = {}): FindingSummary => ({
   id: 'find-1',
   refNo: 'NC-001',
   clauseRef: '6.1',
-  findingType: 'minor_nc',
+  findingType: 'Minor NC',
   severity: 'medium',
   hasEvidence: true,
   hasRootCause: false,
+  hasCorrection: false,
+  hasCapa: false,
+  owner: '',
+  targetDate: null,
   actionRef: null,
   raisedAt: '2026-06-25T00:00:00.000Z',
   respondedAt: null,
@@ -181,8 +196,13 @@ const camera = (over: Partial<CameraHealth> = {}): CameraHealth => ({
   reported: 'online',
   effective: 'online',
   cause: 'none',
-  blamedRecorderId: null,
+  // `blamedOn` replaced the old `blamedRecorderId` when the CCTV module went back
+  // to the reference's four-value cause vocabulary (self / dvr / meraki / none):
+  // a dark camera can now be blamed on its DVR or on the site network above it,
+  // and a bare recorder id could not say which.
+  blamedOn: null,
   observedDefects: [],
+  defects: [],
   recording: 'recording',
   working: true,
   healthy: true,
@@ -733,16 +753,17 @@ describe('trainingRollup', () => {
       [
         requirement({ personKey: 'a' }),
         requirement({ personKey: 'b' }),
-        requirement({ personKey: 'c', outcome: 'Failed' }),
-        requirement({ personKey: 'd', outcome: 'Passed', expiresOn: '2026-01-01' }),
+        requirement({ personKey: 'c', expiresOn: '2025-01-01' }),
+        requirement({ personKey: 'd', expiresOn: '2026-01-01' }),
       ],
       TODAY,
     )
     expect(rollup.required).toBe(4)
     expect(rollup.certified).toBe(2)
     expect(rollup.compliancePercent).toBe(50)
-    expect(rollup.byState.expired).toBe(1)
-    expect(rollup.byState.not_certified).toBe(1)
+    // Two lapsed certificates. There is no separate "attempted and failed" state:
+    // the reference has no outcome axis, so a lapse is the only way to be uncertified.
+    expect(rollup.byState.expired).toBe(2)
   })
 
   it('collapses repeat sittings of the same course to one requirement', () => {
@@ -761,8 +782,8 @@ describe('trainingRollup', () => {
   it('keeps requirements for the same person on different courses apart', () => {
     const rollup = trainingRollup(
       [
-        requirement({ personKey: 'a', courseCode: 'FIRE-01' }),
-        requirement({ personKey: 'a', courseCode: 'FA-01' }),
+        requirement({ personKey: 'a', courseId: 'FIRE-01' }),
+        requirement({ personKey: 'a', courseId: 'FA-01' }),
       ],
       TODAY,
     )
@@ -785,22 +806,23 @@ describe('trainingRollup', () => {
   it('names the courses with gaps', () => {
     const rollup = trainingRollup(
       [
-        requirement({ personKey: 'a', courseCode: 'FIRE-01', outcome: 'Failed' }),
-        requirement({ personKey: 'b', courseCode: 'FIRE-01', outcome: 'Failed' }),
-        requirement({ personKey: 'c', courseCode: 'FA-01' }),
+        requirement({ personKey: 'a', courseId: 'FIRE-01', expiresOn: '2025-01-01' }),
+        requirement({ personKey: 'b', courseId: 'FIRE-01', expiresOn: '2025-01-01' }),
+        requirement({ personKey: 'c', courseId: 'FA-01' }),
       ],
       TODAY,
     )
     expect(rollup.gapsByCourse).toEqual({ 'FIRE-01': 2 })
-    expect(rollup.byJobFunction).toEqual({ Operator: 3 })
+    expect(rollup.byCategory).toEqual({ 'Fire Safety': 3 })
   })
 
   it('does not chase an expiry for a course that has none', () => {
     const rollup = trainingRollup(
-      [requirement({ expiresOn: null, validityMonths: null })],
+      [requirement({ expiresOn: null })],
       TODAY,
     )
-    expect(rollup.byState.never_expires).toBe(1)
+    // 'none' is the reference's literal for a course that does not expire.
+    expect(rollup.byState.none).toBe(1)
     expect(rollup.compliancePercent).toBe(100)
     expect(rollup.expiry.total).toBe(0)
   })
@@ -885,25 +907,25 @@ describe('findingRollup', () => {
   it('counts by severity and by type', () => {
     const rollup = findingRollup(
       [
-        finding({ id: '1', severity: 'critical', findingType: 'major_nc' }),
-        finding({ id: '2', severity: 'low', findingType: 'observation' }),
-        finding({ id: '3', severity: 'low', findingType: 'minor_nc' }),
+        finding({ id: '1', severity: 'critical', findingType: 'Major NC' }),
+        finding({ id: '2', severity: 'low', findingType: 'Observation' }),
+        finding({ id: '3', severity: 'low', findingType: 'Minor NC' }),
       ],
       TODAY,
     )
     expect(rollup.bySeverity).toEqual({ low: 2, medium: 0, high: 0, critical: 1 })
-    expect(rollup.byType.major_nc).toBe(1)
-    expect(rollup.byType.observation).toBe(1)
+    expect(rollup.byType['Major NC']).toBe(1)
+    expect(rollup.byType.Observation).toBe(1)
   })
 
-  // Folding conformities and observations into `open` is how a dashboard reports
-  // forty outstanding items when three are outstanding.
-  it('leaves findings needing no corrective action out of the state counts', () => {
+  // Under the reference's vocabulary every recognised type needs a response, so
+  // only a finding whose type cannot be read stays out of the state counts.
+  it('leaves a finding with an unreadable type out of the state counts', () => {
     const rollup = findingRollup(
       [
-        finding({ id: '1', findingType: 'observation' }),
+        finding({ id: '1', findingType: 'Observation' }),
         finding({ id: '2', findingType: 'minor_nc' }),
-        finding({ id: '3', findingType: 'major_nc', respondedAt: '2026-06-26T00:00:00.000Z' }),
+        finding({ id: '3', findingType: 'Major NC', respondedAt: '2026-06-26T00:00:00.000Z' }),
       ],
       TODAY,
     )
@@ -915,8 +937,8 @@ describe('findingRollup', () => {
     const rollup = findingRollup(
       [
         // A major NC raised in January has long since blown its window.
-        finding({ id: '1', findingType: 'major_nc', raisedAt: '2026-01-01T00:00:00.000Z' }),
-        finding({ id: '2', findingType: 'major_nc', raisedAt: '2026-06-29T00:00:00.000Z' }),
+        finding({ id: '1', findingType: 'Major NC', raisedAt: '2026-01-01T00:00:00.000Z' }),
+        finding({ id: '2', findingType: 'Major NC', raisedAt: '2026-06-29T00:00:00.000Z' }),
       ],
       TODAY,
     )

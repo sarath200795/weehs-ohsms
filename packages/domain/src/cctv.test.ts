@@ -2,19 +2,23 @@ import { describe, expect, it } from 'vitest'
 import {
   CAMERA_DEFECTS,
   CAMERA_RECORDING_STATES,
-  CAMERA_REPORTED_STATUSES,
   CAMERA_STATUSES,
+  CAMERA_STATUS_LABELS,
   CHECK_DUE_SOON_DAYS,
   CHECK_NOTE_MAX,
   FOOTAGE_AVAILABILITY_RANK,
   FOOTAGE_EXPIRING_SOON_DAYS,
   FOOTAGE_REQUEST_STATUSES,
   FOOTAGE_WINDOW_MAX_DAYS,
-  OTHER_CAMERA_DEFECT_CODE,
-  RECORDER_OUTAGE_MIN_CAMERAS,
+  OFFLINE_CAUSES,
+  OFFLINE_CAUSE_LABELS,
+  OUTAGE_MIN_CAMERAS,
+  REPORTABLE_CAMERA_DEFECTS,
   addDays,
+  applyCameraDefectReport,
   applyFootageDecision,
   applyHealthCheck,
+  asReportedOn,
   cameraDefectDefinition,
   cameraEstateSummary,
   cameraHealth,
@@ -22,8 +26,9 @@ import {
   cameraTarget,
   canCreateCamera,
   canDecideFootageRequest,
-  canDecommissionCamera,
   canRecordHealthCheck,
+  canRemoveCamera,
+  canReportCameraDefects,
   canRequestFootage,
   canUpdateCamera,
   canViewCctv,
@@ -33,25 +38,24 @@ import {
   checkWarningWindow,
   checksNewestFirst,
   decisionsNewestFirst,
-  defectOpenSince,
   footageRequestTarget,
   footageWindowState,
-  isCameraDeployed,
   isCameraStatus,
   isCameraType,
   isFootageRequestOpen,
   isUsableCameraName,
   latestCheck,
-  normaliseReportedStatus,
+  nextReportedOn,
+  normaliseCameraStatus,
   openCameraDefects,
-  presumedOutageRecorderIds,
-  presumedRecorderOutages,
-  refuseCameraStatusChange,
+  presumedDvrOutages,
+  presumedOutages,
+  presumedSiteOutages,
   refuseFootageDecision,
   sortCamerasByCheckUrgency,
   sortFootageRequestsByUrgency,
-  statusAfterHealthCheck,
   validateCamera,
+  validateCameraDefectReport,
   validateFootageRequest,
   validateHealthCheck,
   type Camera,
@@ -97,7 +101,7 @@ const check = (over: Partial<CameraHealthCheck> = {}): CameraHealthCheck => ({
   checkedOn: TODAY,
   checkedBy: 'uid_checker',
   recordedAt: new Date(NOW).toISOString(),
-  reportedStatus: 'online',
+  status: 'online',
   recording: 'recording',
   defects: [],
   note: '',
@@ -106,24 +110,26 @@ const check = (over: Partial<CameraHealthCheck> = {}): CameraHealthCheck => ({
 
 const cameraInput = (over: Partial<CameraInput> = {}): Partial<CameraInput> => ({
   siteId: 'site_a',
+  siteName: 'Bengaluru Plant',
   region: 'North',
   entity: 'COCO',
   name: 'CAM-001',
   cameraType: 'Fixed Dome',
   make: 'Hikvision',
   model: 'DS-2CD',
-  locationDetail: 'Warehouse, north wall, 4m',
-  coverageArea: 'Loading bay and goods-in door',
-  recorderId: 'NVR-01',
+  location: 'Loading bay and goods-in door',
+  dvrId: 'NVR-01',
   channel: 'CH-04',
   ipAddress: '10.0.4.21',
   retentionDays: 30,
   checkIntervalDays: 30,
   commissionedOn: '2025-06-01',
   notes: null,
-  status: 'in_service',
-  reportedStatus: 'online',
+  status: 'online',
+  statusAt: new Date(NOW).toISOString(),
   recording: 'recording',
+  defects: [],
+  defectReportedOn: '',
   checks: [],
   schemaVersion: 1,
   ...over,
@@ -153,7 +159,7 @@ const requestInput = (over: Partial<FootageRequestInput> = {}): Partial<FootageR
   region: 'North',
   entity: 'COCO',
   cameraName: 'CAM-001',
-  coverageArea: 'Loading bay and goods-in door',
+  cameraLocation: 'Loading bay and goods-in door',
   retentionDays: 30,
   purpose: 'Incident investigation',
   justification: 'enc:v1:abc',
@@ -188,31 +194,49 @@ const fields = (errors: readonly { field: string }[]) => errors.map((e) => e.fie
 
 // ── Reported status ─────────────────────────────────────────────────────────
 
-describe('normaliseReportedStatus', () => {
+describe('the camera status vocabulary', () => {
+  it('is exactly the reference’s three values, with the reference’s labels', () => {
+    // The whole status axis of the module. An earlier version of this file also
+    // carried a four-state lifecycle — in_service / fault_reported / under_repair /
+    // decommissioned — that the reference module does not have and never had. If
+    // any of those literals reappears, this test is where it should die.
+    expect([...CAMERA_STATUSES]).toEqual(['online', 'offline', 'unknown'])
+    expect(CAMERA_STATUS_LABELS.online).toBe('Online')
+    expect(CAMERA_STATUS_LABELS.offline).toBe('Offline')
+    // "Not reported" rather than "Unknown": nothing has checked, which is a
+    // different statement from "we checked and could not tell".
+    expect(CAMERA_STATUS_LABELS.unknown).toBe('Not reported')
+  })
+})
+
+describe('normaliseCameraStatus', () => {
   it('accepts the canonical values', () => {
-    expect(normaliseReportedStatus('online')).toBe('online')
-    expect(normaliseReportedStatus('offline')).toBe('offline')
-    expect(normaliseReportedStatus('unknown')).toBe('unknown')
+    expect(normaliseCameraStatus('online')).toBe('online')
+    expect(normaliseCameraStatus('offline')).toBe('offline')
+    expect(normaliseCameraStatus('unknown')).toBe('unknown')
   })
 
-  it('accepts the synonyms real exports and spreadsheets contain', () => {
-    for (const up of ['UP', ' Up ', 'active', 'WORKING']) {
-      expect(normaliseReportedStatus(up)).toBe('online')
+  it('accepts every synonym the reference accepted', () => {
+    // The reference's own two tables, unioned. `ok`, `yes`, `no` and `not working`
+    // came from its CSV import and were missing here, so a spreadsheet saying "Yes"
+    // in the Status column landed as `unknown` and the camera looked unchecked.
+    for (const up of ['UP', ' Up ', 'active', 'WORKING', 'ok', 'YES']) {
+      expect(normaliseCameraStatus(up), up).toBe('online')
     }
-    for (const down of ['Down', 'DOWN ', 'inactive', 'faulty']) {
-      expect(normaliseReportedStatus(down)).toBe('offline')
+    for (const down of ['Down', 'DOWN ', 'inactive', 'faulty', 'not working', 'No']) {
+      expect(normaliseCameraStatus(down), down).toBe('offline')
     }
   })
 
   it('treats anything unrecognised as unknown rather than guessing', () => {
     // Reading "degraded" as online would hide a fault; reading it as offline would
     // invent one. Neither is a defensible guess.
-    expect(normaliseReportedStatus('degraded')).toBe('unknown')
-    expect(normaliseReportedStatus('')).toBe('unknown')
-    expect(normaliseReportedStatus(null)).toBe('unknown')
-    expect(normaliseReportedStatus(undefined)).toBe('unknown')
-    expect(normaliseReportedStatus(1)).toBe('unknown')
-    expect(normaliseReportedStatus({})).toBe('unknown')
+    expect(normaliseCameraStatus('degraded')).toBe('unknown')
+    expect(normaliseCameraStatus('')).toBe('unknown')
+    expect(normaliseCameraStatus(null)).toBe('unknown')
+    expect(normaliseCameraStatus(undefined)).toBe('unknown')
+    expect(normaliseCameraStatus(1)).toBe('unknown')
+    expect(normaliseCameraStatus({})).toBe('unknown')
   })
 })
 
@@ -263,18 +287,13 @@ describe('type guards', () => {
     expect(isCameraType('Webcam')).toBe(false)
     expect(isCameraType(null)).toBe(false)
 
-    expect(isCameraStatus('in_service')).toBe(true)
+    expect(isCameraStatus('online')).toBe(true)
+    expect(isCameraStatus('unknown')).toBe(true)
+    // The lifecycle literals this module used to carry. They are not statuses any
+    // more, and nothing should accept them.
+    expect(isCameraStatus('in_service')).toBe(false)
     expect(isCameraStatus('active')).toBe(false)
     expect(isCameraStatus(undefined)).toBe(false)
-  })
-
-  it('count fault_reported as still deployed but under_repair as not', () => {
-    // The difference is what "was the loading bay covered on the 4th" turns on: a
-    // smeared camera was there, a camera at the contractor was not.
-    expect(isCameraDeployed('in_service')).toBe(true)
-    expect(isCameraDeployed('fault_reported')).toBe(true)
-    expect(isCameraDeployed('under_repair')).toBe(false)
-    expect(isCameraDeployed('decommissioned')).toBe(false)
   })
 
   it('treat requested and approved footage requests as open', () => {
@@ -286,60 +305,45 @@ describe('type guards', () => {
   })
 })
 
-// ── Camera status transitions ───────────────────────────────────────────────
+// ── The cause vocabulary ────────────────────────────────────────────────────
 
-describe('refuseCameraStatusChange', () => {
-  it('permits the repair loop in both directions', () => {
-    // The whole point: a camera comes back to where it started.
-    expect(refuseCameraStatusChange('in_service', 'fault_reported')).toBeNull()
-    expect(refuseCameraStatusChange('fault_reported', 'under_repair')).toBeNull()
-    expect(refuseCameraStatusChange('under_repair', 'in_service')).toBeNull()
-  })
-
-  it('permits recommissioning a decommissioned camera', () => {
-    // A refurbished unit remounted is ordinary, and a new record for it would split
-    // one camera's check history across two documents.
-    expect(refuseCameraStatusChange('decommissioned', 'in_service')).toBeNull()
-  })
-
-  it('refuses moves the table does not contain', () => {
-    expect(refuseCameraStatusChange('decommissioned', 'under_repair')).toBe('not_allowed')
-    expect(refuseCameraStatusChange('decommissioned', 'fault_reported')).toBe('not_allowed')
-  })
-
-  it('distinguishes the three kinds of refusal', () => {
-    expect(refuseCameraStatusChange('in_service', 'in_service')).toBe('same_status')
-    expect(refuseCameraStatusChange('retired', 'in_service')).toBe('unknown_from')
-    expect(refuseCameraStatusChange('in_service', 'mothballed')).toBe('unknown_to')
-  })
-
-  it('reports an unknown source before an unknown destination', () => {
-    // Both are wrong, but a record sitting in an unrecognised status is the more
-    // urgent fact and the one an admin has to fix first.
-    expect(refuseCameraStatusChange('retired', 'mothballed')).toBe('unknown_from')
-  })
-
-  it('leaves every declared status reachable from somewhere', () => {
-    for (const target of CAMERA_STATUSES) {
-      const reachable = CAMERA_STATUSES.some(
-        (from) => from !== target && refuseCameraStatusChange(from, target) === null,
-      )
-      expect(reachable, `${target} is unreachable`).toBe(true)
-    }
+describe('OFFLINE_CAUSES', () => {
+  it('is the reference’s four-value enum with the reference’s labels', () => {
+    // `dvr` and `meraki` send a technician to two different rooms. An earlier
+    // version of this file collapsed them into one `recorder`, which is exactly the
+    // information the module exists to preserve.
+    expect([...OFFLINE_CAUSES]).toEqual(['self', 'dvr', 'meraki', 'none'])
+    expect(OFFLINE_CAUSE_LABELS.self).toBe('Device fault')
+    expect(OFFLINE_CAUSE_LABELS.dvr).toBe('DVR down')
+    expect(OFFLINE_CAUSE_LABELS.meraki).toBe('Meraki down')
+    expect(OFFLINE_CAUSE_LABELS.none).toBe('—')
   })
 })
 
 // ── Defect catalogue ────────────────────────────────────────────────────────
 
 describe('the camera defect catalogue', () => {
-  it('has no offline entry, derived or otherwise', () => {
-    // `offline` is computed from the reported status. A stored one is how a
-    // streaming camera stays flagged offline for ever.
-    expect(CAMERA_DEFECTS.map((d) => d.code)).not.toContain('offline')
+  it('is the reference’s list, with the reference’s labels', () => {
+    expect(CAMERA_DEFECTS.map((d) => d.code)).toEqual(['offline', 'blur', 'blocked', 'angle'])
+    expect(cameraDefectDefinition('blur')?.label).toBe('Blur')
+    expect(cameraDefectDefinition('blocked')?.label).toBe('Blocked')
+    // Reproduced verbatim, odd English and all: it is what the people using the
+    // reference read on their screens.
+    expect(cameraDefectDefinition('angle')?.label).toBe('Angle not proper')
   })
 
-  it('carries an "other" escape hatch, which the reference lacked', () => {
-    expect(cameraDefectDefinition(OTHER_CAMERA_DEFECT_CODE)).not.toBeNull()
+  it('carries offline as DERIVED and keeps it off the pickable list', () => {
+    // It is computed from the reported status. A hand-entered one is how a
+    // streaming camera stays flagged offline for ever.
+    expect(cameraDefectDefinition('offline')?.derived).toBe(true)
+    expect(REPORTABLE_CAMERA_DEFECTS.map((d) => d.code)).toEqual(['blur', 'blocked', 'angle'])
+  })
+
+  it('has no "other" escape hatch', () => {
+    // Added here at one point and removed again: the reference kept this list short
+    // on purpose, and an `other` bucket is where a fault vocabulary stops being
+    // reportable.
+    expect(cameraDefectDefinition('other')).toBeNull()
   })
 
   it('marks only the faults that make footage worthless as blinding', () => {
@@ -399,209 +403,314 @@ describe('checksNewestFirst', () => {
 })
 
 describe('openCameraDefects', () => {
-  it('takes the most recent check as the current state', () => {
-    // Each check is a complete observation, so the latest supersedes the rest.
-    const subject = camera({
-      checks: [
-        check({ id: 'old', checkedOn: shift(-20), defects: ['blur', 'blocked'] }),
-        check({ id: 'new', checkedOn: shift(-2), defects: ['angle'] }),
-      ],
-    })
-    expect(openCameraDefects(subject)).toEqual(['angle'])
+  it('reads the camera’s LIVE defect list, the way the reference stored it', () => {
+    // Not a derivation over the check log. The reference kept the current list on
+    // the device and so does this — a check writes it, and the list is the answer.
+    expect(openCameraDefects(camera({ defects: ['blur', 'angle'] }))).toEqual(['blur', 'angle'])
   })
 
-  it('is empty for a camera that has never been checked', () => {
-    expect(openCameraDefects(camera({ checks: [] }))).toEqual([])
+  it('is empty for a camera with nothing standing against it', () => {
+    expect(openCameraDefects(camera({ defects: [] }))).toEqual([])
   })
 
-  it('is empty once a clean check supersedes a faulty one', () => {
-    const subject = camera({
-      checks: [
-        check({ id: 'old', checkedOn: shift(-20), defects: ['blur'] }),
-        check({ id: 'new', checkedOn: shift(-1), defects: [] }),
-      ],
-    })
-    expect(openCameraDefects(subject)).toEqual([])
-  })
-
-  it('strips a stored offline, which a record imported from the old schema carries', () => {
-    const subject = camera({
-      checks: [check({ defects: ['offline', 'blur'] as unknown as string[] })],
-    })
-    expect(openCameraDefects(subject)).toEqual(['blur'])
+  it('strips a stored offline, which a record imported from a reference estate carries', () => {
+    expect(openCameraDefects(camera({ defects: ['offline', 'blur'] }))).toEqual(['blur'])
   })
 })
 
-describe('defectOpenSince', () => {
-  it('dates a fault to the first check that saw it, not the latest', () => {
-    // Adding a second defect must not re-date the first. The reference needed a
-    // procedural rule for this; here it falls out of the log.
-    const subject = camera({
-      checks: [
-        check({ id: '1', checkedOn: shift(-30), defects: ['blur'] }),
-        check({ id: '2', checkedOn: shift(-20), defects: ['blur'] }),
-        check({ id: '3', checkedOn: shift(-10), defects: ['blur', 'angle'] }),
-      ],
-    })
-    expect(defectOpenSince(subject, 'blur')).toBe(shift(-30))
-    expect(defectOpenSince(subject, 'angle')).toBe(shift(-10))
+// ── The report date ─────────────────────────────────────────────────────────
+
+describe('asReportedOn', () => {
+  it('keeps a plain YYYY-MM-DD and blanks everything else', () => {
+    // Records that predate the field carry nothing at all, and they must survive a
+    // read rather than break one.
+    expect(asReportedOn('2026-08-17')).toBe('2026-08-17')
+    expect(asReportedOn(' 2026-08-17 ')).toBe('2026-08-17')
+    expect(asReportedOn('17/08/2026')).toBe('')
+    expect(asReportedOn(undefined)).toBe('')
+    expect(asReportedOn(null)).toBe('')
+    expect(asReportedOn(20260817)).toBe('')
+  })
+})
+
+describe('nextReportedOn', () => {
+  it('dates the FIRST defect on a clean camera to the day of the observation', () => {
+    expect(nextReportedOn({ before: [], after: ['blur'], current: '', today: shift(-3) })).toBe(
+      shift(-3),
+    )
   })
 
-  it('dates a fault that was fixed and came back to its return', () => {
-    const subject = camera({
-      checks: [
-        check({ id: '1', checkedOn: shift(-40), defects: ['blur'] }),
-        check({ id: '2', checkedOn: shift(-30), defects: [] }),
-        check({ id: '3', checkedOn: shift(-5), defects: ['blur'] }),
-      ],
-    })
-    expect(defectOpenSince(subject, 'blur')).toBe(shift(-5))
+  it('does not re-date an existing fault when a second one is added', () => {
+    // The reference's rule, and its reason: adding "angle" in July must not claim
+    // the lens was smeared in July when it was found in March.
+    expect(
+      nextReportedOn({
+        before: ['blur'],
+        after: ['blur', 'angle'],
+        current: shift(-30),
+        today: TODAY,
+      }),
+    ).toBe(shift(-30))
   })
 
-  it('returns null for a fault that is not currently open', () => {
-    // Distinct from "open, date unknown", and collapsing the two would report a
-    // cleared fault as an undated live one.
-    const subject = camera({
-      checks: [
-        check({ id: '1', checkedOn: shift(-20), defects: ['blur'] }),
-        check({ id: '2', checkedOn: shift(-1), defects: [] }),
-      ],
-    })
-    expect(defectOpenSince(subject, 'blur')).toBeNull()
+  it('leaves a blank date blank rather than inventing today’s', () => {
+    // An invented date is indistinguishable from a recorded one once it is stored.
+    expect(
+      nextReportedOn({ before: ['blur'], after: ['blur', 'angle'], current: '', today: TODAY }),
+    ).toBe('')
   })
 
-  it('returns null when there are no checks at all', () => {
-    expect(defectOpenSince(camera({ checks: [] }), 'blur')).toBeNull()
+  it('clears the date when the last defect is cleared', () => {
+    // There is nothing left for it to describe.
+    expect(
+      nextReportedOn({ before: ['blur'], after: [], current: shift(-30), today: TODAY }),
+    ).toBe('')
+  })
+})
+
+describe('validateCameraDefectReport and applyCameraDefectReport', () => {
+  const clean = camera({ defects: [], defectReportedOn: '' })
+
+  it('accepts a plain defect report', () => {
+    expect(validateCameraDefectReport({ defects: ['blur'] }, TODAY)).toEqual([])
+  })
+
+  it('refuses the derived offline code rather than dropping it silently', () => {
+    // The reference stripped it on write. Refusing says so instead: a caller that
+    // ticked "Offline" would otherwise believe it had been stored.
+    const errors = validateCameraDefectReport({ defects: ['offline'] }, TODAY)
+    expect(fields(errors)).toContain('defects')
+  })
+
+  it('refuses an unknown code and a duplicated one', () => {
+    expect(fields(validateCameraDefectReport({ defects: ['smashed'] }, TODAY))).toContain('defects')
+    expect(fields(validateCameraDefectReport({ defects: ['blur', 'blur'] }, TODAY))).toContain('defects')
+  })
+
+  it('refuses a report date in the future, in the reference’s own words', () => {
+    // A defect in a month nobody has reached yet is a defect no report would find.
+    const errors = validateCameraDefectReport(
+      { defects: ['blur'], defectReportedOn: shift(1) },
+      TODAY,
+    )
+    expect(fields(errors)).toContain('defectReportedOn')
+    expect(errors[0]?.message).toBe('A defect cannot be reported in the future')
+  })
+
+  it('dates the first defect raised on a clean camera to today', () => {
+    expect(applyCameraDefectReport(clean, { defects: ['blur'] }, TODAY)).toEqual({
+      defects: ['blur'],
+      defectReportedOn: TODAY,
+    })
+  })
+
+  it('keeps a corrected date the person typed', () => {
+    expect(
+      applyCameraDefectReport(clean, { defects: ['blur'], defectReportedOn: shift(-6) }, TODAY),
+    ).toEqual({ defects: ['blur'], defectReportedOn: shift(-6) })
+  })
+
+  it('clears the date with the last defect', () => {
+    const faulty = camera({ defects: ['blur'], defectReportedOn: shift(-30) })
+    expect(applyCameraDefectReport(faulty, { defects: [] }, TODAY)).toEqual({
+      defects: [],
+      defectReportedOn: '',
+    })
+  })
+
+  it('drops blanks, duplicates and the derived code on the way in', () => {
+    expect(
+      applyCameraDefectReport(clean, { defects: ['', 'blur', 'blur', 'offline', 'angle'] }, TODAY).defects,
+    ).toEqual(['blur', 'angle'])
   })
 })
 
 // ── The cascade: why a camera is dark ───────────────────────────────────────
 
-describe('presumedRecorderOutages', () => {
-  const dark = (name: string, recorderId: string) =>
-    camera({ name, recorderId, reportedStatus: 'offline' })
-  const lit = (name: string, recorderId: string) =>
-    camera({ name, recorderId, reportedStatus: 'online' })
+describe('presumedDvrOutages', () => {
+  const dark = (name: string, dvrId: string, siteId = 'site_a') =>
+    camera({ name, dvrId, siteId, status: 'offline' })
+  const lit = (name: string, dvrId: string, siteId = 'site_a') =>
+    camera({ name, dvrId, siteId, status: 'online' })
 
-  it('blames the recorder when every one of its cameras is dark', () => {
-    const outages = presumedRecorderOutages([
+  it('blames the DVR when every one of its cameras is dark', () => {
+    const outages = presumedDvrOutages([
       dark('a', 'NVR-01'),
       dark('b', 'NVR-01'),
       dark('c', 'NVR-01'),
     ])
-    expect(outages).toEqual([{ recorderId: 'NVR-01', cameras: 3 }])
+    expect(outages).toEqual([{ dvrId: 'NVR-01', cameras: 3 }])
   })
 
-  it('does not blame the recorder while one of its cameras still answers', () => {
+  it('does not blame the DVR while one of its cameras still answers', () => {
     // The surviving camera is direct evidence that the recorder is up.
-    expect(presumedRecorderOutages([dark('a', 'NVR-01'), lit('b', 'NVR-01')])).toEqual([])
+    expect(presumedDvrOutages([dark('a', 'NVR-01'), lit('b', 'NVR-01')])).toEqual([])
   })
 
-  it('refuses to blame a recorder on the strength of one camera', () => {
+  it('refuses to blame a DVR on the strength of one camera', () => {
     // The boundary. One dark camera cannot distinguish a failed camera from a
     // failed recorder, and guessing "recorder" sends a technician to the rack when
     // the broken thing is on the wall.
-    expect(RECORDER_OUTAGE_MIN_CAMERAS).toBe(2)
-    expect(presumedRecorderOutages([dark('a', 'NVR-01')])).toEqual([])
-    expect(presumedRecorderOutages([dark('a', 'NVR-01'), dark('b', 'NVR-01')])).toHaveLength(1)
+    expect(OUTAGE_MIN_CAMERAS).toBe(2)
+    expect(presumedDvrOutages([dark('a', 'NVR-01')])).toEqual([])
+    expect(presumedDvrOutages([dark('a', 'NVR-01'), dark('b', 'NVR-01')])).toHaveLength(1)
   })
 
   it('treats unknown as answering, so an uncommissioned camera cannot fake an outage', () => {
     expect(
-      presumedRecorderOutages([
+      presumedDvrOutages([
         dark('a', 'NVR-01'),
-        camera({ name: 'b', recorderId: 'NVR-01', reportedStatus: 'unknown' }),
+        camera({ name: 'b', dvrId: 'NVR-01', status: 'unknown' }),
       ]),
     ).toEqual([])
   })
 
-  it('ignores decommissioned cameras entirely', () => {
-    // A recorder whose cameras were all removed would otherwise read as a live
-    // outage for ever.
-    const outages = presumedRecorderOutages([
-      camera({ name: 'a', recorderId: 'NVR-09', reportedStatus: 'offline', status: 'decommissioned' }),
-      camera({ name: 'b', recorderId: 'NVR-09', reportedStatus: 'offline', status: 'decommissioned' }),
-    ])
-    expect(outages).toEqual([])
-  })
-
-  it('ignores cameras with no recorder recorded', () => {
-    expect(presumedRecorderOutages([dark('a', ''), dark('b', '  ')])).toEqual([])
+  it('ignores cameras with no DVR recorded', () => {
+    expect(presumedDvrOutages([dark('a', ''), dark('b', '  ')])).toEqual([])
   })
 
   it('keeps recorders independent of one another', () => {
-    const outages = presumedRecorderOutages([
+    const outages = presumedDvrOutages([
       dark('a', 'NVR-01'),
       dark('b', 'NVR-01'),
       lit('c', 'NVR-02'),
       dark('d', 'NVR-02'),
     ])
-    expect(outages.map((o) => o.recorderId)).toEqual(['NVR-01'])
+    expect(outages.map((o) => o.dvrId)).toEqual(['NVR-01'])
   })
 
-  it('sorts biggest outage first, then by recorder id', () => {
-    const outages = presumedRecorderOutages([
-      dark('a', 'NVR-02'),
-      dark('b', 'NVR-02'),
-      dark('c', 'NVR-01'),
-      dark('d', 'NVR-01'),
-      dark('e', 'NVR-01'),
-      dark('f', 'NVR-03'),
-      dark('g', 'NVR-03'),
+  it('sorts biggest outage first, then by DVR id', () => {
+    const outages = presumedDvrOutages([
+      dark('a', 'NVR-02', 's1'),
+      dark('b', 'NVR-02', 's1'),
+      dark('c', 'NVR-01', 's2'),
+      dark('d', 'NVR-01', 's2'),
+      dark('e', 'NVR-01', 's2'),
+      dark('f', 'NVR-03', 's3'),
+      dark('g', 'NVR-03', 's3'),
     ])
     expect(outages).toEqual([
-      { recorderId: 'NVR-01', cameras: 3 },
-      { recorderId: 'NVR-02', cameras: 2 },
-      { recorderId: 'NVR-03', cameras: 2 },
+      { dvrId: 'NVR-01', cameras: 3 },
+      { dvrId: 'NVR-02', cameras: 2 },
+      { dvrId: 'NVR-03', cameras: 2 },
     ])
   })
 
   it('survives an empty estate', () => {
-    expect(presumedRecorderOutages([])).toEqual([])
-    expect(presumedOutageRecorderIds([]).size).toBe(0)
+    expect(presumedDvrOutages([])).toEqual([])
+    expect(presumedOutages([]).dvrs.size).toBe(0)
+  })
+})
+
+describe('presumedSiteOutages', () => {
+  const dark = (name: string, dvrId: string, siteId: string) =>
+    camera({ name, dvrId, siteId, status: 'offline' })
+
+  it('blames the site network when two separate recorders go dark together', () => {
+    // The evidence that recovers the reference's `meraki` cause without its Meraki
+    // register: two recorders failing at the same moment at one site is not two
+    // coincidences, it is the thing above both of them.
+    expect(
+      presumedSiteOutages([
+        dark('a', 'NVR-01', 'site_a'),
+        dark('b', 'NVR-01', 'site_a'),
+        dark('c', 'NVR-02', 'site_a'),
+      ]),
+    ).toEqual([{ siteId: 'site_a', dvrs: 2, cameras: 3 }])
+  })
+
+  it('does not call a single dark recorder a network outage', () => {
+    // It is one DVR outage, and calling it a network fault sends somebody to the
+    // wrong room.
+    expect(
+      presumedSiteOutages([dark('a', 'NVR-01', 'site_a'), dark('b', 'NVR-01', 'site_a')]),
+    ).toEqual([])
+  })
+
+  it('does not blame the network while any camera at the site still answers', () => {
+    expect(
+      presumedSiteOutages([
+        dark('a', 'NVR-01', 'site_a'),
+        dark('b', 'NVR-02', 'site_a'),
+        camera({ name: 'c', dvrId: 'NVR-03', siteId: 'site_a', status: 'online' }),
+      ]),
+    ).toEqual([])
+  })
+
+  it('suppresses the DVR outages underneath a darkened site', () => {
+    // The reference's precedence: a camera under a Meraki-darkened DVR reads
+    // "Meraki down", because otherwise fixing the DVR becomes the recommended
+    // action for a DVR nobody has touched.
+    const cameras = [
+      dark('a', 'NVR-01', 'site_a'),
+      dark('b', 'NVR-01', 'site_a'),
+      dark('c', 'NVR-02', 'site_a'),
+      dark('d', 'NVR-02', 'site_a'),
+    ]
+    expect(presumedSiteOutages(cameras)).toHaveLength(1)
+    expect(presumedDvrOutages(cameras)).toEqual([])
   })
 })
 
 describe('cameraHealth', () => {
   it('reports a streaming, recording, sound camera as healthy and evidential', () => {
-    const health = cameraHealth(camera({ checks: [check()] }))
+    const health = cameraHealth(camera())
     expect(health.effective).toBe('online')
     expect(health.cause).toBe('none')
     expect(health.working).toBe(true)
     expect(health.healthy).toBe(true)
     expect(health.evidential).toBe(true)
     expect(health.orphan).toBe(false)
+    expect(health.defects).toEqual([])
   })
 
   it('blames the camera when its siblings are fine', () => {
-    const health = cameraHealth(camera({ reportedStatus: 'offline' }), new Set())
+    const health = cameraHealth(camera({ status: 'offline' }))
     expect(health.effective).toBe('offline')
     expect(health.cause).toBe('self')
-    expect(health.blamedRecorderId).toBeNull()
+    expect(health.blamedOn).toBeNull()
   })
 
-  it('blames the recorder when the whole recorder is presumed down', () => {
+  it('blames the DVR when the whole recorder is presumed down', () => {
     // The inversion of the reference's precedence, and the reason for it: the
     // outage is inferred FROM the camera statuses, so blaming each camera for its
     // own offline report would defeat the inference entirely.
+    const health = cameraHealth(camera({ status: 'offline', dvrId: 'NVR-01' }), {
+      dvrs: new Set(['NVR-01']),
+      sites: new Set(),
+    })
+    expect(health.cause).toBe('dvr')
+    expect(health.blamedOn).toEqual({ kind: 'dvr', id: 'NVR-01' })
+  })
+
+  it('blames the site network over the DVR when both are presumed down', () => {
+    // The reference's own precedence, kept: fixing the DVR must not be the
+    // recommended action for a DVR nobody has touched.
     const health = cameraHealth(
-      camera({ reportedStatus: 'offline', recorderId: 'NVR-01' }),
-      new Set(['NVR-01']),
+      camera({ status: 'offline', dvrId: 'NVR-01', siteId: 'site_a' }),
+      { dvrs: new Set(['NVR-01']), sites: new Set(['site_a']) },
     )
-    expect(health.cause).toBe('recorder')
-    expect(health.blamedRecorderId).toBe('NVR-01')
+    expect(health.cause).toBe('meraki')
+    expect(health.blamedOn).toEqual({ kind: 'meraki', id: 'site_a' })
   })
 
   it('does not blame an unrelated recorder that happens to be down', () => {
-    const health = cameraHealth(
-      camera({ reportedStatus: 'offline', recorderId: 'NVR-02' }),
-      new Set(['NVR-01']),
-    )
+    const health = cameraHealth(camera({ status: 'offline', dvrId: 'NVR-02' }), {
+      dvrs: new Set(['NVR-01']),
+      sites: new Set(),
+    })
     expect(health.cause).toBe('self')
   })
 
+  it('derives the offline defect chip rather than reading a stored one', () => {
+    // The reference prepended it on display and stripped it on every write.
+    const health = cameraHealth(camera({ status: 'offline', defects: ['blur'] }))
+    expect(health.defects).toEqual(['offline', 'blur'])
+    expect(health.observedDefects).toEqual(['blur'])
+  })
+
   it('treats an unreported camera as working, and says so separately', () => {
-    const health = cameraHealth(camera({ reportedStatus: 'unknown' }))
+    const health = cameraHealth(camera({ status: 'unknown' }))
     expect(health.reported).toBe('unknown')
     expect(health.effective).toBe('unknown')
     expect(health.working).toBe(true)
@@ -611,7 +720,7 @@ describe('cameraHealth', () => {
   it('separates working from healthy for a streaming but blurred camera', () => {
     // Both facts matter, and folding them together is how a smeared lens counts as
     // fine in the uptime figure quoted in a review meeting.
-    const health = cameraHealth(camera({ checks: [check({ defects: ['blur'] })] }))
+    const health = cameraHealth(camera({ defects: ['blur'] }))
     expect(health.working).toBe(true)
     expect(health.healthy).toBe(false)
     expect(health.evidential).toBe(false)
@@ -619,14 +728,14 @@ describe('cameraHealth', () => {
   })
 
   it('keeps a wrongly-angled camera evidential, because it still records something', () => {
-    const health = cameraHealth(camera({ checks: [check({ defects: ['angle'] })] }))
+    const health = cameraHealth(camera({ defects: ['angle'] }))
     expect(health.healthy).toBe(false)
     expect(health.evidential).toBe(true)
   })
 
   it('refuses to call an online but non-recording camera healthy or evidential', () => {
     // The worst case in the module, and invisible in any online/offline count.
-    const health = cameraHealth(camera({ recording: 'not_recording', checks: [check()] }))
+    const health = cameraHealth(camera({ recording: 'not_recording' }))
     expect(health.working).toBe(true)
     expect(health.healthy).toBe(false)
     expect(health.evidential).toBe(false)
@@ -634,28 +743,41 @@ describe('cameraHealth', () => {
 
   it('refuses to call an unconfirmed recording state evidential', () => {
     // "We think it was recording" is not something to promise an investigator.
-    const health = cameraHealth(camera({ recording: 'unknown', checks: [check()] }))
+    const health = cameraHealth(camera({ recording: 'unknown' }))
     expect(health.healthy).toBe(true)
     expect(health.evidential).toBe(false)
   })
 
-  it('flags a camera with no recorder as an orphan rather than blaming anything', () => {
-    const health = cameraHealth(camera({ recorderId: '', reportedStatus: 'offline' }), new Set(['']))
+  it('flags a camera with no DVR as an orphan rather than blaming anything', () => {
+    const health = cameraHealth(camera({ dvrId: '', status: 'offline' }), {
+      dvrs: new Set(['']),
+      sites: new Set(),
+    })
     expect(health.orphan).toBe(true)
     expect(health.cause).toBe('self')
-    expect(health.blamedRecorderId).toBeNull()
+    expect(health.blamedOn).toBeNull()
   })
 })
 
 describe('cameraHealthList', () => {
   it('computes the outage inference once and applies it to every camera', () => {
     const healths = cameraHealthList([
-      camera({ name: 'a', recorderId: 'NVR-01', reportedStatus: 'offline' }),
-      camera({ name: 'b', recorderId: 'NVR-01', reportedStatus: 'offline' }),
-      camera({ name: 'c', recorderId: 'NVR-02', reportedStatus: 'offline' }),
-      camera({ name: 'd', recorderId: 'NVR-02', reportedStatus: 'online' }),
+      camera({ name: 'a', dvrId: 'NVR-01', status: 'offline' }),
+      camera({ name: 'b', dvrId: 'NVR-01', status: 'offline' }),
+      camera({ name: 'c', dvrId: 'NVR-02', status: 'offline' }),
+      camera({ name: 'd', dvrId: 'NVR-02', status: 'online' }),
     ])
-    expect(healths.map((h) => h.cause)).toEqual(['recorder', 'recorder', 'self', 'none'])
+    expect(healths.map((h) => h.cause)).toEqual(['dvr', 'dvr', 'self', 'none'])
+  })
+
+  it('reports a whole-site blackout as a network fault, not as four DVR faults', () => {
+    const healths = cameraHealthList([
+      camera({ name: 'a', dvrId: 'NVR-01', siteId: 'site_a', status: 'offline' }),
+      camera({ name: 'b', dvrId: 'NVR-01', siteId: 'site_a', status: 'offline' }),
+      camera({ name: 'c', dvrId: 'NVR-02', siteId: 'site_a', status: 'offline' }),
+      camera({ name: 'd', dvrId: 'NVR-02', siteId: 'site_a', status: 'offline' }),
+    ])
+    expect(healths.map((h) => h.cause)).toEqual(['meraki', 'meraki', 'meraki', 'meraki'])
   })
 
   it('survives an empty estate', () => {
@@ -697,48 +819,59 @@ describe('cameraEstateSummary', () => {
 
   it('computes uptime to one decimal place', () => {
     const healths = cameraHealthList([
-      camera({ name: 'a', recorderId: 'R1' }),
-      camera({ name: 'b', recorderId: 'R2' }),
-      camera({ name: 'c', recorderId: 'R3', reportedStatus: 'offline' }),
+      camera({ name: 'a', dvrId: 'R1' }),
+      camera({ name: 'b', dvrId: 'R2' }),
+      camera({ name: 'c', dvrId: 'R3', status: 'offline' }),
     ])
     expect(cameraEstateSummary(healths).uptime).toBeCloseTo(66.7, 1)
   })
 
-  it('reports one recorder outage rather than twelve camera faults', () => {
+  it('reports one DVR outage rather than twelve camera faults', () => {
     // The number this module exists to produce.
     const cameras = Array.from({ length: 12 }, (_, i) =>
-      camera({ name: `CAM-${i}`, recorderId: 'NVR-01', reportedStatus: 'offline' }),
+      camera({ name: `CAM-${i}`, dvrId: 'NVR-01', status: 'offline' }),
     )
-    const summary = cameraEstateSummary(
-      cameraHealthList(cameras),
-      presumedRecorderOutages(cameras),
-    )
+    const summary = cameraEstateSummary(cameraHealthList(cameras), presumedDvrOutages(cameras))
     expect(summary.offline).toBe(12)
-    expect(summary.byCause.recorder).toBe(12)
+    expect(summary.byCause.dvr).toBe(12)
     expect(summary.byCause.self).toBe(0)
     expect(summary.recorderOutages).toBe(1)
   })
 
-  it('splits the offline count exactly across the three causes', () => {
+  it('counts a whole-site blackout as one site outage', () => {
     const cameras = [
-      camera({ name: 'a', recorderId: 'NVR-01', reportedStatus: 'offline' }),
-      camera({ name: 'b', recorderId: 'NVR-01', reportedStatus: 'offline' }),
-      camera({ name: 'c', recorderId: 'NVR-02', reportedStatus: 'offline' }),
-      camera({ name: 'd', recorderId: 'NVR-02', reportedStatus: 'online' }),
-      camera({ name: 'e', recorderId: 'NVR-03', reportedStatus: 'unknown' }),
+      camera({ name: 'a', dvrId: 'NVR-01', siteId: 'site_a', status: 'offline' }),
+      camera({ name: 'b', dvrId: 'NVR-01', siteId: 'site_a', status: 'offline' }),
+      camera({ name: 'c', dvrId: 'NVR-02', siteId: 'site_a', status: 'offline' }),
     ]
-    const summary = cameraEstateSummary(cameraHealthList(cameras), presumedRecorderOutages(cameras))
-    const { self, recorder, none } = summary.byCause
-    expect(self + recorder + none).toBe(summary.offline)
+    const summary = cameraEstateSummary(cameraHealthList(cameras), presumedDvrOutages(cameras))
+    expect(summary.byCause.meraki).toBe(3)
+    expect(summary.siteOutages).toBe(1)
+    // The DVR count is deliberately zero: the recorders below a dark network are
+    // not what anybody should be sent to fix.
+    expect(summary.recorderOutages).toBe(0)
+  })
+
+  it('splits the offline count exactly across the four causes', () => {
+    const cameras = [
+      camera({ name: 'a', dvrId: 'NVR-01', status: 'offline' }),
+      camera({ name: 'b', dvrId: 'NVR-01', status: 'offline' }),
+      camera({ name: 'c', dvrId: 'NVR-02', status: 'offline' }),
+      camera({ name: 'd', dvrId: 'NVR-02', status: 'online' }),
+      camera({ name: 'e', dvrId: 'NVR-03', status: 'unknown' }),
+    ]
+    const summary = cameraEstateSummary(cameraHealthList(cameras), presumedDvrOutages(cameras))
+    const { self, dvr, meraki, none } = summary.byCause
+    expect(self + dvr + meraki + none).toBe(summary.offline)
     expect(summary.unknown).toBe(1)
   })
 
   it('counts impaired and non-recording cameras that no uptime figure would show', () => {
     const summary = cameraEstateSummary(
       cameraHealthList([
-        camera({ name: 'a', recorderId: 'R1', checks: [check({ defects: ['blur'] })] }),
-        camera({ name: 'b', recorderId: 'R2', recording: 'not_recording', checks: [check()] }),
-        camera({ name: 'c', recorderId: 'R3', checks: [check()] }),
+        camera({ name: 'a', dvrId: 'R1', defects: ['blur'] }),
+        camera({ name: 'b', dvrId: 'R2', recording: 'not_recording' }),
+        camera({ name: 'c', dvrId: 'R3' }),
       ]),
     )
     expect(summary.uptime).toBe(100)
@@ -750,7 +883,7 @@ describe('cameraEstateSummary', () => {
 
   it('counts orphans', () => {
     const summary = cameraEstateSummary(
-      cameraHealthList([camera({ name: 'a', recorderId: '' }), camera({ name: 'b', recorderId: 'R1' })]),
+      cameraHealthList([camera({ name: 'a', dvrId: '' }), camera({ name: 'b', dvrId: 'R1' })]),
     )
     expect(summary.orphans).toBe(1)
   })
@@ -900,7 +1033,7 @@ describe('validateHealthCheck', () => {
     expect(
       validateHealthCheck(subject, {
         checkedOn: TODAY,
-        reportedStatus: 'online',
+        status: 'online',
         recording: 'recording',
         defects: [],
         note: '',
@@ -933,7 +1066,7 @@ describe('validateHealthCheck', () => {
     expect(
       validateHealthCheck(subject, {
         checkedOn: shift(-4),
-        reportedStatus: 'online',
+        status: 'online',
         recording: 'recording',
         defects: [],
         note: '',
@@ -950,23 +1083,12 @@ describe('validateHealthCheck', () => {
     expect(fields(errors)).toContain('checkedOn')
   })
 
-  it('refuses a check against a decommissioned camera', () => {
-    // Almost always a check logged against the wrong name, and accepting it would
-    // quietly resurrect a camera that is off the wall.
-    const errors = validateHealthCheck(
-      camera({ status: 'decommissioned' }),
-      { checkedOn: TODAY, defects: [] },
-      TODAY,
-    )
-    expect(fields(errors)).toContain('status')
-  })
-
   it('rejects an unknown reported status or recording state', () => {
     expect(
       fields(
-        validateHealthCheck(subject, { checkedOn: TODAY, reportedStatus: 'flaky', defects: [] }, TODAY),
+        validateHealthCheck(subject, { checkedOn: TODAY, status: 'flaky', defects: [] }, TODAY),
       ),
-    ).toContain('reportedStatus')
+    ).toContain('status')
     expect(
       fields(
         validateHealthCheck(subject, { checkedOn: TODAY, recording: 'maybe', defects: [] }, TODAY),
@@ -997,33 +1119,6 @@ describe('validateHealthCheck', () => {
     ).toContain('defects')
   })
 
-  it('requires a note when the defect is "other"', () => {
-    // A bare "Other" cannot be triaged, costed or actioned without walking back to
-    // the camera — which is the trip the check was supposed to save.
-    const errors = validateHealthCheck(
-      subject,
-      { checkedOn: TODAY, defects: [OTHER_CAMERA_DEFECT_CODE], note: '   ' },
-      TODAY,
-    )
-    expect(fields(errors)).toContain('note')
-  })
-
-  it('accepts "other" once it carries a note', () => {
-    expect(
-      validateHealthCheck(
-        subject,
-        {
-          checkedOn: TODAY,
-          reportedStatus: 'online',
-          recording: 'recording',
-          defects: [OTHER_CAMERA_DEFECT_CODE],
-          note: 'Housing cracked, water ingress visible',
-        },
-        TODAY,
-      ),
-    ).toEqual([])
-  })
-
   it('caps the note length', () => {
     const errors = validateHealthCheck(
       subject,
@@ -1035,94 +1130,18 @@ describe('validateHealthCheck', () => {
 
   it('reports every problem at once rather than one at a time', () => {
     const errors = validateHealthCheck(
-      camera({ status: 'decommissioned' }),
-      { checkedOn: shift(3), reportedStatus: 'flaky', defects: ['nope'] },
+      subject,
+      { checkedOn: shift(3), status: 'flaky', defects: ['nope'] },
       TODAY,
     )
-    expect(new Set(fields(errors))).toEqual(
-      new Set(['status', 'checkedOn', 'reportedStatus', 'defects']),
-    )
-  })
-})
-
-describe('statusAfterHealthCheck', () => {
-  it('raises a fault when the camera is found dark', () => {
-    expect(
-      statusAfterHealthCheck('in_service', {
-        reportedStatus: 'offline',
-        recording: 'unknown',
-        defects: [],
-      }),
-    ).toBe('fault_reported')
-  })
-
-  it('raises a fault when the camera is streaming but not recording', () => {
-    expect(
-      statusAfterHealthCheck('in_service', {
-        reportedStatus: 'online',
-        recording: 'not_recording',
-        defects: [],
-      }),
-    ).toBe('fault_reported')
-  })
-
-  it('raises a fault for any observed defect, including a non-blinding one', () => {
-    expect(
-      statusAfterHealthCheck('in_service', {
-        reportedStatus: 'online',
-        recording: 'recording',
-        defects: ['angle'],
-      }),
-    ).toBe('fault_reported')
-  })
-
-  it('does not raise a fault on silence', () => {
-    // A camera that has never answered would otherwise be filed as broken on the
-    // strength of nothing.
-    expect(
-      statusAfterHealthCheck('in_service', {
-        reportedStatus: 'unknown',
-        recording: 'unknown',
-        defects: [],
-      }),
-    ).toBe('in_service')
-  })
-
-  it('returns a faulty camera to service on a clean check', () => {
-    // A repair is proved by somebody looking at the camera, not by somebody
-    // clicking a button, so there is no separate "mark repaired" step to forget.
-    const clean = { reportedStatus: 'online', recording: 'recording', defects: [] } as const
-    expect(statusAfterHealthCheck('fault_reported', clean)).toBe('in_service')
-    expect(statusAfterHealthCheck('under_repair', clean)).toBe('in_service')
-  })
-
-  it('leaves a camera already away for repair where it is when it is still faulty', () => {
-    // Same reasoning as an extinguisher already at the contractor: it must not
-    // reappear on the list of things to send away.
-    expect(
-      statusAfterHealthCheck('under_repair', {
-        reportedStatus: 'offline',
-        recording: 'unknown',
-        defects: [],
-      }),
-    ).toBe('under_repair')
-  })
-
-  it('never moves a decommissioned camera', () => {
-    expect(
-      statusAfterHealthCheck('decommissioned', {
-        reportedStatus: 'online',
-        recording: 'recording',
-        defects: [],
-      }),
-    ).toBe('decommissioned')
+    expect(new Set(fields(errors))).toEqual(new Set(['checkedOn', 'status', 'defects']))
   })
 })
 
 describe('applyHealthCheck', () => {
   const input = {
     checkedOn: shift(-1),
-    reportedStatus: 'UP',
+    status: 'UP',
     recording: 'recording',
     defects: ['blur'],
     note: '  Lens filmed over  ',
@@ -1145,7 +1164,7 @@ describe('applyHealthCheck', () => {
 
   it('normalises a synonym status and trims the note', () => {
     const { check: entry } = applyHealthCheck(camera(), input, 'uid_bob', NOW)
-    expect(entry.reportedStatus).toBe('online')
+    expect(entry.status).toBe('online')
     expect(entry.note).toBe('Lens filmed over')
   })
 
@@ -1169,17 +1188,54 @@ describe('applyHealthCheck', () => {
     expect(entry.defects).toEqual(['blur'])
   })
 
-  it('returns the status the check implies', () => {
-    const { status } = applyHealthCheck(camera(), input, 'uid_bob', NOW)
-    expect(status).toBe('fault_reported')
+  it('leaves the camera in exactly the status the checker reported', () => {
+    // There is no routing rule any more, because there is no lifecycle to route
+    // into. A camera found dark is `offline`; there is no `fault_reported`.
+    expect(applyHealthCheck(camera(), input, 'uid_bob', NOW).status).toBe('online')
+    expect(
+      applyHealthCheck(camera(), { ...input, status: 'down' }, 'uid_bob', NOW).status,
+    ).toBe('offline')
+  })
+
+  it('replaces the live defect list and dates it to the day of the observation', () => {
+    // A check is a complete observation, so its list supersedes what was standing
+    // before — which is how the reference behaved and is why it needed no separate
+    // rule for clearing a fault.
+    const result = applyHealthCheck(camera({ defects: [], defectReportedOn: '' }), input, 'uid_bob', NOW)
+    expect(result.defects).toEqual(['blur'])
+    expect(result.defectReportedOn).toBe(shift(-1))
+  })
+
+  it('does not re-date a fault that was already standing', () => {
+    const faulty = camera({ defects: ['blur'], defectReportedOn: shift(-30) })
+    const result = applyHealthCheck(
+      faulty,
+      { ...input, defects: ['blur', 'angle'] },
+      'uid_bob',
+      NOW,
+    )
+    expect(result.defectReportedOn).toBe(shift(-30))
+  })
+
+  it('clears the report date when a clean check clears the last fault', () => {
+    const faulty = camera({ defects: ['blur'], defectReportedOn: shift(-30) })
+    const result = applyHealthCheck(faulty, { ...input, defects: [] }, 'uid_bob', NOW)
+    expect(result.defects).toEqual([])
+    expect(result.defectReportedOn).toBe('')
   })
 
   it('throws on an unknown defect code rather than silently dropping it', () => {
-    // A discarded "view blocked" leaves a camera pointing at a skip and marked in
-    // service.
+    // A discarded "view blocked" leaves a camera pointing at a skip and marked
+    // sound.
     expect(() =>
       applyHealthCheck(camera(), { ...input, defects: ['smashed'] }, 'uid_bob', NOW),
     ).toThrow(/smashed/)
+  })
+
+  it('throws on the derived offline code', () => {
+    expect(() =>
+      applyHealthCheck(camera(), { ...input, defects: ['offline'] }, 'uid_bob', NOW),
+    ).toThrow(/offline/)
   })
 
   it('produces distinct ids for two checks recorded in the same millisecond', () => {
@@ -1228,16 +1284,18 @@ describe('validateCamera', () => {
     expect(fields(validateCamera(cameraInput({ entity: '' })))).toContain('entity')
   })
 
-  it('requires both location fields, for different reasons', () => {
-    expect(fields(validateCamera(cameraInput({ locationDetail: '' })))).toContain('locationDetail')
-    const coverage = validateCamera(cameraInput({ coverageArea: '  ' }))
-    expect(fields(coverage)).toContain('coverageArea')
-    expect(coverage[0]?.message).toContain('footage request')
+  it('accepts a blank location, because the reference does', () => {
+    // Deliberately NOT required. Two invented fields (`locationDetail` and
+    // `coverageArea`, both required) stood here before; the reference asks one
+    // optional question and stores one answer. Recorded as a gap rather than
+    // silently corrected — a camera with no location is hard to find when a footage
+    // request needs it.
+    expect(validateCamera(cameraInput({ location: '' }))).toEqual([])
   })
 
-  it('requires a recorder, because the cascade is worked out down that chain', () => {
-    const errors = validateCamera(cameraInput({ recorderId: '' }))
-    expect(fields(errors)).toContain('recorderId')
+  it('requires a DVR, because the cascade is worked out down that chain', () => {
+    const errors = validateCamera(cameraInput({ dvrId: '' }))
+    expect(fields(errors)).toContain('dvrId')
     expect(errors[0]?.message).toContain('separately')
   })
 
@@ -1281,11 +1339,11 @@ describe('validateCamera', () => {
     )
   })
 
-  it('rejects a status or reported status outside the declared sets', () => {
-    expect(fields(validateCamera(cameraInput({ status: 'active' as never })))).toContain('status')
-    expect(
-      fields(validateCamera(cameraInput({ reportedStatus: 'flaky' as never }))),
-    ).toContain('reportedStatus')
+  it('rejects a status outside the declared set, including the old lifecycle values', () => {
+    expect(fields(validateCamera(cameraInput({ status: 'flaky' as never })))).toContain('status')
+    expect(fields(validateCamera(cameraInput({ status: 'in_service' as never })))).toContain(
+      'status',
+    )
   })
 })
 
@@ -1728,7 +1786,7 @@ describe('authority', () => {
     expect(canViewCctv(admin, SOUTH)).toBe(true)
     expect(canCreateCamera(admin, SOUTH)).toBe(true)
     expect(canUpdateCamera(admin, NORTH, SOUTH)).toBe(true)
-    expect(canDecommissionCamera(admin, SOUTH)).toBe(true)
+    expect(canRemoveCamera(admin, SOUTH)).toBe(true)
   })
 
   it('lets a site admin run the cameras at their own site but not remove them', () => {
@@ -1737,7 +1795,8 @@ describe('authority', () => {
     expect(canViewCctv(siteAdmin, NORTH)).toBe(true)
     expect(canCreateCamera(siteAdmin, NORTH)).toBe(true)
     expect(canRecordHealthCheck(siteAdmin, NORTH)).toBe(true)
-    expect(canDecommissionCamera(siteAdmin, NORTH)).toBe(false)
+    expect(canReportCameraDefects(siteAdmin, NORTH)).toBe(true)
+    expect(canRemoveCamera(siteAdmin, NORTH)).toBe(false)
   })
 
   it('confines a site admin to their own site', () => {
@@ -1804,10 +1863,44 @@ describe('the shipped CCTV schemas', () => {
   })
 
   it('keep every camera field queryable', () => {
-    // A camera's location and coverage area are what a footage request is resolved
-    // against, so sealing any of them would mean answering "which camera saw the
-    // loading bay" by downloading the register and decrypting it in a browser.
+    // A camera's location is what a footage request is resolved against, so sealing
+    // it would mean answering "which camera saw the loading bay" by downloading the
+    // register and decrypting it in a browser. Plain throughout, as the reference
+    // had it.
     expect(CCTV_SCHEMA.fields.filter((f) => f.sensitivity !== 'plain')).toEqual([])
+  })
+
+  it('capture the reference’s eight camera fields, with its labels and requiredness', () => {
+    // The core parity assertion for this module. Keys, visible labels and required
+    // flags are the reference's add/edit modal, field for field.
+    const byKey = new Map(CCTV_SCHEMA.fields.map((f) => [f.key, f]))
+    const expected: ReadonlyArray<readonly [string, string, string, boolean]> = [
+      ['name', 'Name', 'text', true],
+      ['location', 'Location', 'text', false],
+      ['dvrId', 'Records to DVR', 'text', true],
+      ['channel', 'Channel', 'text', false],
+      // The reference's label really does say "Make / model" over an input bound
+      // only to `model`. Reproduced, not corrected — see the schema file.
+      ['model', 'Make / model', 'text', false],
+      ['siteId', 'Site', 'site', true],
+      ['status', 'Reported status', 'select', true],
+      ['notes', 'Notes', 'textarea', false],
+    ]
+    for (const [key, label, type, required] of expected) {
+      const field = byKey.get(key)
+      expect(field, `${key} is missing from the camera schema`).toBeDefined()
+      expect(field?.label, key).toBe(label)
+      expect(field?.type, key).toBe(type)
+      expect(field?.required, key).toBe(required)
+    }
+    expect(byKey.get('status')?.options).toEqual([...CAMERA_STATUSES])
+  })
+
+  it('no longer carries the two invented location fields', () => {
+    const keys = new Set(CCTV_SCHEMA.fields.map((f) => f.key))
+    for (const invented of ['locationDetail', 'coverageArea', 'recorderId']) {
+      expect(keys.has(invented), `${invented} is not a reference field`).toBe(false)
+    }
   })
 
   it('seal exactly the two footage-request fields that describe people', () => {
@@ -1827,13 +1920,12 @@ describe('the shipped CCTV schemas', () => {
     const values: Record<string, unknown> = {
       name: 'CAM-001',
       cameraType: 'Fixed Dome',
-      make: 'Hikvision',
       model: 'DS-2CD',
       siteId: 'site_a',
-      locationDetail: 'Warehouse, north wall',
-      coverageArea: 'Loading bay',
-      recorderId: 'NVR-01',
+      location: 'Loading bay',
+      dvrId: 'NVR-01',
       channel: 'CH-04',
+      status: 'online',
       ipAddress: '10.0.4.21',
       retentionDays: 30,
       checkIntervalDays: 30,
@@ -1849,23 +1941,25 @@ describe('the shipped CCTV schemas', () => {
       name: 'CAM-001',
       cameraType: 'Webcam',
       siteId: 'site_a',
-      locationDetail: 'x',
-      coverageArea: 'y',
-      recorderId: 'NVR-01',
+      location: 'y',
+      dvrId: 'NVR-01',
+      status: 'online',
       retentionDays: 30,
       checkIntervalDays: 30,
     })
     expect(fields(errors)).toContain('cameraType')
   })
 
-  it('does not offer status, reportedStatus, recording or checks as form fields', () => {
-    // They are workflow and observation, not data entry. Rendering them would let
-    // whoever fills the form in declare the camera healthy in the same action that
-    // created it — the same reasoning as `status` in workflow.ts.
+  it('keeps the observation fields off the form, but not the reported status', () => {
+    // `defects`, `defectReportedOn`, `recording` and `checks` are observations
+    // written by a check or by the defects editor — the reference captured its
+    // defect pair through a SECOND modal, not the add/edit form. `status` IS on the
+    // form, because the reference put it there.
     const keys = new Set(CCTV_SCHEMA.fields.map((f) => f.key))
-    for (const owned of ['status', 'reportedStatus', 'recording', 'checks']) {
+    for (const owned of ['defects', 'defectReportedOn', 'recording', 'checks', 'statusAt']) {
       expect(keys.has(owned), `${owned} must not be a form field`).toBe(false)
     }
+    expect(keys.has('status')).toBe(true)
   })
 
   it('does not offer status or requestedBy on a footage request either', () => {
@@ -1875,9 +1969,15 @@ describe('the shipped CCTV schemas', () => {
     }
   })
 
-  it('declares every reported status and recording state it enforces', () => {
+  it('declares no SLA, because none of the three statuses is a stage', () => {
+    // The previous version set SLAs against `fault_reported` and `under_repair`,
+    // two statuses that never existed in the reference. Nothing here is late.
+    expect(CCTV_SCHEMA.granularity.slaDays).toEqual({})
+  })
+
+  it('declares every status and recording state it enforces', () => {
     // Guards against the enums drifting apart from the labels a page renders.
-    expect(CAMERA_REPORTED_STATUSES).toHaveLength(3)
+    expect(CAMERA_STATUSES).toHaveLength(3)
     expect(CAMERA_RECORDING_STATES).toHaveLength(3)
   })
 })

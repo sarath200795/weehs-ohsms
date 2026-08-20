@@ -5,15 +5,23 @@ import type { FieldDefinition, ModuleSchema } from '@weehs/domain'
 import { requirePrincipal } from '@/server/session'
 import {
   TrainingInvalid,
+  assignCourse,
+  assignmentSchema,
+  cancelAssignments,
   courseSchema,
   createCourse,
   createSession,
-  retireCourse,
+  decideRequest,
+  deleteCourse,
+  deleteSession,
+  requestPlace,
   sessionSchema,
   updateCourse,
   updateSession,
   withdrawRecord,
+  withdrawRequest,
 } from '@/server/training'
+import type { RequestStatus } from '@weehs/domain'
 import { EMPTY_TRAINING_FORM_STATE, type TrainingFormState } from './form-state'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -121,10 +129,10 @@ export async function createCourseAction(
   try {
     const principal = await requirePrincipal()
     const schema = await courseSchema(principal)
-    const { code } = await createCourse(principal, readValues(schema, form))
+    const { id } = await createCourse(principal, readValues(schema, form))
     revalidatePath('/training/courses')
     revalidatePath('/training')
-    return { ok: true, fieldErrors: [], message: `${code} added to the catalogue`, id: code }
+    return { ok: true, fieldErrors: [], message: 'Course added', id }
   } catch (error) {
     return asFormState(error)
   }
@@ -156,17 +164,17 @@ export async function updateCourseAction(
   }
 }
 
-export async function retireCourseAction(code: string): Promise<TrainingFormState> {
+export async function deleteCourseAction(id: string): Promise<TrainingFormState> {
   try {
     const principal = await requirePrincipal()
-    await retireCourse(principal, code)
+    await deleteCourse(principal, id)
     revalidatePath('/training/courses')
     revalidatePath('/training')
     return {
       ok: true,
       fieldErrors: [],
-      message: `${code} retired. Certifications already issued under it keep their history.`,
-      id: code,
+      message: 'Course deleted. Certifications already issued under it keep their history.',
+      id,
     }
   } catch (error) {
     return asFormState(error)
@@ -225,6 +233,151 @@ export async function withdrawRecordAction(id: string): Promise<TrainingFormStat
     revalidatePath('/training')
     revalidatePath('/training/records')
     return { ok: true, fieldErrors: [], message: 'Certification withdrawn', id }
+  } catch (error) {
+    return asFormState(error)
+  }
+}
+
+// ── Sessions: deleting one takes its requests with it ────────────────────────
+
+export async function deleteSessionAction(id: string): Promise<TrainingFormState> {
+  try {
+    const principal = await requirePrincipal()
+    const removed = await deleteSession(principal, id)
+    revalidatePath('/training/sessions')
+    revalidatePath('/training/my')
+    return {
+      ok: true,
+      fieldErrors: [],
+      // Said out loud because it is destructive beyond the thing being deleted. A
+      // request left pointing at a session that no longer exists is a person who
+      // still appears to be waiting and whom nobody can admit.
+      message:
+        removed === 0
+          ? 'Session deleted.'
+          : `Session deleted, along with ${removed} request${removed === 1 ? '' : 's'} for a place on it.`,
+      id,
+    }
+  } catch (error) {
+    return asFormState(error)
+  }
+}
+
+// ── Assignments ──────────────────────────────────────────────────────────────
+
+/**
+ * Assign a course to a group.
+ *
+ * The TARGET LIST is resolved in the browser and posted, because working out who is
+ * "everyone in the Safety department" needs the member directory, the site register
+ * and the org's department list — all of which the Admin Workspace already has open
+ * in order to show the live "N employees will be assigned" preview. Re-deriving it
+ * here would be a second implementation of the same rule, and the two would
+ * eventually disagree about who was in a group.
+ *
+ * The server still refuses anybody who is not an active member, so the posted list
+ * widens nothing.
+ */
+export async function assignCourseAction(
+  _prev: TrainingFormState,
+  form: FormData,
+): Promise<TrainingFormState> {
+  try {
+    const principal = await requirePrincipal()
+    const schema = await assignmentSchema(principal)
+    const values = readValues(schema, form)
+    const targets = form.getAll('targets').filter((v): v is string => typeof v === 'string')
+
+    const result = await assignCourse(principal, values, targets)
+    revalidatePath('/training/admin')
+    revalidatePath('/training/my')
+    return {
+      ok: true,
+      fieldErrors: [],
+      // The skipped count is reported rather than swallowed: "assigned to 12" when
+      // 40 were selected reads as a failure unless the reason is on screen.
+      message:
+        `Assigned to ${result.assigned} employee${result.assigned === 1 ? '' : 's'}` +
+        (result.skipped > 0
+          ? ` — ${result.skipped} already had this course open and were skipped.`
+          : '.'),
+      id: result.batchId,
+    }
+  } catch (error) {
+    return asFormState(error)
+  }
+}
+
+export async function cancelAssignmentsAction(ids: readonly string[]): Promise<TrainingFormState> {
+  try {
+    const principal = await requirePrincipal()
+    const cancelled = await cancelAssignments(principal, ids)
+    revalidatePath('/training/admin')
+    revalidatePath('/training/my')
+    return {
+      ok: true,
+      fieldErrors: [],
+      message: `${cancelled} open assignment${cancelled === 1 ? '' : 's'} cancelled.`,
+      id: null,
+    }
+  } catch (error) {
+    return asFormState(error)
+  }
+}
+
+// ── Requests for a place ─────────────────────────────────────────────────────
+
+/**
+ * Ask for a place on a sitting.
+ *
+ * A server action rather than an API route because nothing here is sealed — the
+ * request carries a session id and the signed-in uid, both of which the server
+ * already knows — and a `<form action={…}>` submits without JavaScript.
+ */
+export async function requestPlaceAction(sessionId: string): Promise<TrainingFormState> {
+  try {
+    const principal = await requirePrincipal()
+    const { id } = await requestPlace(principal, sessionId)
+    revalidatePath('/training/my')
+    revalidatePath('/training/sessions')
+    return {
+      ok: true,
+      fieldErrors: [],
+      message: 'Requested — your trainer will confirm your place.',
+      id,
+    }
+  } catch (error) {
+    return asFormState(error)
+  }
+}
+
+export async function withdrawRequestAction(id: string): Promise<TrainingFormState> {
+  try {
+    const principal = await requirePrincipal()
+    await withdrawRequest(principal, id)
+    revalidatePath('/training/my')
+    revalidatePath('/training/sessions')
+    return { ok: true, fieldErrors: [], message: 'Request withdrawn.', id }
+  } catch (error) {
+    return asFormState(error)
+  }
+}
+
+export async function decideRequestAction(
+  id: string,
+  status: RequestStatus,
+): Promise<TrainingFormState> {
+  try {
+    const principal = await requirePrincipal()
+    await decideRequest(principal, id, status)
+    revalidatePath('/training/sessions')
+    revalidatePath('/training/my')
+    return {
+      ok: true,
+      fieldErrors: [],
+      message: status === 'approved' ? 'Place confirmed.' : 'Request declined.',
+      id,
+    }
   } catch (error) {
     return asFormState(error)
   }

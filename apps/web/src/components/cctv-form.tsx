@@ -23,11 +23,11 @@ import { EMPTY_CAMERA_FORM_STATE, type CameraFormState } from '@/app/cctv/form-s
 // copies would drift.
 //
 // Note that no encryption happens here, unlike the footage-request form. Every
-// camera field is `plain`, deliberately — a camera's location and coverage area are
-// what a footage request is resolved against, so sealing them would mean answering
-// "which camera saw the loading bay" by downloading the register and decrypting it
-// in a browser. Because nothing is sealed, an ordinary server action works and the
-// form submits without JavaScript.
+// camera field is `plain`, as it was in the reference — a camera's location is what
+// a footage request is resolved against, so sealing it would mean answering "which
+// camera saw the loading bay" by downloading the register and decrypting it in a
+// browser. Because nothing is sealed, an ordinary server action works and the form
+// submits without JavaScript.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface CameraFormProps {

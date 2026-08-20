@@ -249,10 +249,18 @@ export interface ActionFact {
  */
 export interface TrainingRequirementFact extends CertificationInputs {
   readonly personKey: string
-  readonly courseCode: string
+  readonly courseId: string
   readonly siteId: string
-  /** Plain by deliberate decision — see schemas/training.ts. Used for grouping. */
-  readonly jobFunction: string
+  /**
+   * The course's category, snapshotted onto the record. Plain, and the module's
+   * only grouping axis.
+   *
+   * It replaces the `jobFunction` this rollup used to tally: the reference
+   * implementation has no job-function field anywhere, so grouping by it would be
+   * grouping by a column no write path fills. Category is what the reference's own
+   * report groups by.
+   */
+  readonly category: string
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -805,7 +813,8 @@ export interface TrainingRollup {
   /** When the currently-valid certificates fall due. */
   readonly expiry: HorizonBuckets
   readonly byCourse: Readonly<Record<string, number>>
-  readonly byJobFunction: Readonly<Record<string, number>>
+  /** Tallied by course CATEGORY — the module's only grouping axis. */
+  readonly byCategory: Readonly<Record<string, number>>
   /** Requirements not satisfied, by course — the remediation list. */
   readonly gapsByCourse: Readonly<Record<string, number>>
 }
@@ -826,14 +835,14 @@ export function trainingRollup(
   requirements: readonly TrainingRequirementFact[],
   today: CalendarDate,
 ): TrainingRollup {
+  // Keyed by the module's stored-and-derived vocabulary, verbatim: a persisted
+  // rollup document holds these five names, so renaming one is a data migration.
   const byState: Record<CertificationState, number> = {
-    not_recorded: 0,
-    not_certified: 0,
+    missing: 0,
     expired: 0,
     expiring: 0,
-    unknown: 0,
     valid: 0,
-    never_expires: 0,
+    none: 0,
   }
 
   // Collapse to one row per (person, course), keeping the best-standing record.
@@ -844,7 +853,7 @@ export function trainingRollup(
 
   for (const requirement of requirements) {
     const status = certificationState(requirement, today)
-    const key = `${requirement.personKey}\u001f${requirement.courseCode}`
+    const key = `${requirement.personKey}\u001f${requirement.courseId}`
     const existing = best.get(key)
     const candidate = { fact: requirement, state: status.state, days: status.daysUntilExpiry }
 
@@ -853,7 +862,7 @@ export function trainingRollup(
       continue
     }
     // Later expiry wins; a record with no expiry at all only wins if the incumbent
-    // is not certified, so a `never_expires` row cannot mask a real lapse.
+    // is not certified, so a non-expiring row cannot mask a real lapse.
     const incumbentCertified = isCertified(existing.state)
     const candidateCertified = isCertified(candidate.state)
     if (candidateCertified && !incumbentCertified) best.set(key, candidate)
@@ -874,12 +883,11 @@ export function trainingRollup(
     byState[row.state] += 1
     if (isCertified(row.state)) {
       certified += 1
-      // never_expires legitimately has no date; it is `unknown` in the pipeline
-      // only in the sense that there is nothing to chase, so it is excluded rather
-      // than reported as a gap.
-      if (row.state !== 'never_expires') expiryDays.push(row.days)
+      // 'none' legitimately has no date — the course does not expire — so there is
+      // nothing to chase and it is excluded rather than reported as a gap.
+      if (row.state !== 'none') expiryDays.push(row.days)
     } else {
-      gapsByCourse[row.fact.courseCode] = (gapsByCourse[row.fact.courseCode] ?? 0) + 1
+      gapsByCourse[row.fact.courseId] = (gapsByCourse[row.fact.courseId] ?? 0) + 1
     }
   }
 
@@ -889,8 +897,8 @@ export function trainingRollup(
     compliancePercent: percentOf(certified, rows.length),
     byState,
     expiry: bucketHorizon(expiryDays),
-    byCourse: tally(rows.map((r) => r.fact.courseCode)),
-    byJobFunction: tally(rows.map((r) => r.fact.jobFunction)),
+    byCourse: tally(rows.map((r) => r.fact.courseId)),
+    byCategory: tally(rows.map((r) => r.fact.category)),
     gapsByCourse,
   }
 }
@@ -1086,13 +1094,17 @@ export function findingRollup(
   today: CalendarDate,
 ): FindingRollup {
   const bySeverity: Record<FindingSeverity, number> = { low: 0, medium: 0, high: 0, critical: 0 }
-  const byType: Record<FindingType, number> = {
-    conformity: 0,
-    observation: 0,
-    opportunity_for_improvement: 0,
-    minor_nc: 0,
-    major_nc: 0,
-  }
+  // ── Derived from FINDING_TYPES rather than typed out ──────────────────────
+  //
+  // It used to be a record literal, and that made it a second copy of the finding
+  // vocabulary which had to be edited by hand every time the first one moved — the
+  // exact edit that was missed when the types became the reference's Title Case
+  // labels. Deriving it means a new type cannot arrive without its bucket.
+  const byType = Object.fromEntries(FINDING_TYPES.map((t) => [t, 0])) as Record<
+    FindingType,
+    number
+  >
+
   const byState: Record<FindingState, number> = { open: 0, responded: 0, verified: 0 }
 
   let responseOverdue = 0
@@ -1106,9 +1118,10 @@ export function findingRollup(
     const type = FINDING_TYPES.find((t) => t === finding.findingType)
     if (type !== undefined) byType[type] += 1
 
-    // Null means the finding needs no corrective action — a conformity or an
-    // observation. Folding those into `open` is how a dashboard reports forty
-    // outstanding items when three are outstanding.
+    // Null means the finding's type is unreadable, so it cannot be placed. Folding
+    // those into `open` is how a dashboard reports outstanding work that nobody
+    // can act on. (Under the reference's vocabulary every recognised type needs a
+    // response, so this branch is now a data-quality case rather than a normal one.)
     const state = findingState(finding)
     if (state !== null) byState[state] += 1
 

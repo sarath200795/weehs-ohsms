@@ -22,18 +22,28 @@ import {
 // ─────────────────────────────────────────────────────────────────────────────
 // rules/55-training.rules
 //
-// Three collections, three read postures, and the reason each is what it is:
+// Five collections, four read postures, and the reason each is what it is:
 //
 //   COURSES are a catalogue — org-wide, because anyone should be able to see what
 //     training exists and how long it stays valid.
-//   SESSIONS are a delivery — scoped, because they name who was and was not there.
+//   SESSIONS are a sitting — scoped when they run at a site. An ONLINE sitting has
+//     no site at all, so it is org-wide readable: an invitation nobody can see is
+//     not an invitation.
 //   RECORDS link a person to a competency — scoped, PLUS the subject always reads
 //     their own, because somebody must be able to check whether their own ticket
 //     has lapsed without asking an administrator.
+//   ASSIGNMENTS and REQUESTS are about ONE person and belong to no site, so the
+//     subject check is the whole read rule.
 //
-// All three are server-write-only. A client-writable training record is a
+// All five are server-write-only. A client-writable training record is a
 // self-issued competency: somebody granting themselves the certification that
-// permits the work.
+// permits the work. A client-writable assignment is worse: setting your own status
+// to 'completed' clears a mandatory obligation without opening the material.
+//
+// The self-read is keyed on `employeeUid`. The clause it replaces read
+// `subjectUid` — a field NO write path ever stamped — so it was dead against real
+// data, and this suite passed only because its own fixture invented the field. A
+// rule testing a value no record carries denies silently.
 // ─────────────────────────────────────────────────────────────────────────────
 
 let env: RulesTestEnvironment
@@ -53,6 +63,9 @@ const db = (c: Record<string, unknown>) => env.authenticatedContext('u1', c).fir
 const coursePath = (id: string, orgId = ORG) => `organizations/${orgId}/trainingCourses/${id}`
 const sessionPath = (id: string, orgId = ORG) => `organizations/${orgId}/trainingSessions/${id}`
 const recordPath = (id: string, orgId = ORG) => `organizations/${orgId}/trainingRecords/${id}`
+const assignmentPath = (id: string, orgId = ORG) =>
+  `organizations/${orgId}/trainingAssignments/${id}`
+const requestPath = (id: string, orgId = ORG) => `organizations/${orgId}/trainingRequests/${id}`
 
 const NOW = '2026-08-17T09:00:00.000Z'
 
@@ -73,8 +86,9 @@ const base = (site: Site) => ({
 
 const course = (over: Record<string, unknown> = {}) => ({
   ...base(SITE_A),
-  title: 'Working at Height',
-  code: 'WAH-01',
+  name: 'Working at Height',
+  category: 'Work at Height',
+  deliveryMode: 'classroom',
   validityMonths: 24,
   mandatory: true,
   ...over,
@@ -82,23 +96,64 @@ const course = (over: Record<string, unknown> = {}) => ({
 
 const session = (site: Site, over: Record<string, unknown> = {}) => ({
   ...base(site),
-  courseId: 'WAH-01',
-  heldOn: '2026-07-02',
-  trainer: 'Priya Nair',
-  attendance: [{ uid: 'u7', present: true }],
+  courseId: 'crs-1',
+  courseName: 'Working at Height',
+  // 'offline' by default: an in-person sitting is the scoped case, and the online
+  // one is asserted separately because it is the case the rule had to widen for.
+  mode: 'offline',
+  validFrom: '2026-07-01',
+  validTo: '2026-07-03',
+  trainerName: 'Priya Nair',
   ...over,
 })
 
-const record = (site: Site, subjectUid: string, over: Record<string, unknown> = {}) => ({
+const onlineSession = (over: Record<string, unknown> = {}) => ({
+  ...base({ siteId: '', region: '', entity: '' }),
+  courseId: 'crs-1',
+  courseName: 'Working at Height',
+  mode: 'online',
+  meetingLink: 'https://example.invalid/join',
+  validFrom: '2026-07-01',
+  validTo: '2026-07-03',
+  ...over,
+})
+
+const record = (site: Site, employeeUid: string, over: Record<string, unknown> = {}) => ({
   ...base(site),
-  courseId: 'WAH-01',
-  subjectUid,
-  // Identity fields are sealed client-side, so a rule cannot read them. What the
-  // rule can still do is stop the wrong people fetching the row at all.
-  personName: 'enc:v1:AAAA',
-  personId: 'enc:v1:BBBB',
+  courseId: 'crs-1',
+  // PLAIN, and this is the field the rule compares to request.auth.uid. Sealing it
+  // would make the self-read impossible to express at all.
+  employeeUid,
+  // The name is sealed client-side, so a rule cannot read it. What the rule can
+  // still do is stop the wrong people fetching the row at all.
+  employeeName: 'enc:v1:AAAA',
   completedOn: '2026-07-02',
   expiresOn: '2028-07-02',
+  ...over,
+})
+
+const assignment = (employeeUid: string, over: Record<string, unknown> = {}) => ({
+  ...base({ siteId: '', region: '', entity: '' }),
+  courseId: 'crs-1',
+  courseName: 'Working at Height',
+  employeeUid,
+  dueDate: '2026-09-01',
+  // The only value a create ever writes. 'completed' and 'cancelled' are reached
+  // through the server and nowhere else.
+  status: 'assigned',
+  batchId: 'asn-1',
+  groupMode: 'site',
+  groupLabel: 'Site: Alpha',
+  ...over,
+})
+
+const placeRequest = (employeeUid: string, over: Record<string, unknown> = {}) => ({
+  ...base({ siteId: '', region: '', entity: '' }),
+  sessionId: 's1',
+  courseId: 'crs-1',
+  courseName: 'Working at Height',
+  employeeUid,
+  status: 'pending',
   ...over,
 })
 
@@ -185,16 +240,31 @@ describe('sessions are scoped — they name who was and was not there', () => {
     await assertFails(setDoc(doc(db(asAdmin()), sessionPath('s4')), session(SITE_A)))
   })
 
-  it('nor amend an attendance list', async () => {
-    // The register of who attended is the evidence a person was trained; editable
-    // attendance is attendance nobody can rely on.
+  it('nor move the window it runs in', async () => {
+    // The window decides whether a sitting is open, and an employee can only ask
+    // for a place on one that has not finished. A client that could push validTo
+    // out could re-open a sitting that has already run.
     await seed(sessionPath('s1'), session(SITE_A))
     await assertFails(
       updateDoc(doc(db(asAdmin()), sessionPath('s1')), {
-        attendance: [{ uid: 'u1', present: true }],
+        validTo: '2099-01-01',
         updatedBy: 'u1',
       }),
     )
+  })
+
+  // The branch the rule had to be widened for. An online sitting carries no site,
+  // region or entity, so canReachRecord matches no grant — without the explicit
+  // mode == 'online' clause every online sitting would be invisible to everybody
+  // except an org admin, and it would DENY rather than error.
+  it('an ONLINE sitting is readable across the whole org, because it has no site', async () => {
+    await seed(sessionPath('s9'), onlineSession())
+    await assertSucceeds(getDoc(doc(db(asEmployee(SITE_B.siteId)), sessionPath('s9'))))
+  })
+
+  it('but still not from another tenant', async () => {
+    await seed(sessionPath('s9', OTHER_ORG), onlineSession())
+    await assertFails(getDoc(doc(db(asAdmin(ORG)), sessionPath('s9', OTHER_ORG))))
   })
 })
 
@@ -229,7 +299,7 @@ describe('a person may always read their own training record', () => {
   })
 
   it('subject-reads-own does NOT reach across tenants', async () => {
-    // A uid is global to the Auth project, so matching subjectUid must never be
+    // A uid is global to the Auth project, so matching employeeUid must never be
     // enough on its own — the org check has to hold first.
     await seed(recordPath('r1', OTHER_ORG), record(SITE_A, 'u1'))
     await assertFails(getDoc(doc(db(asEmployee(SITE_A.siteId, ORG)), recordPath('r1', OTHER_ORG))))
@@ -267,5 +337,83 @@ describe('a training record cannot be self-issued', () => {
   it('nor delete a record that shows a lapse', async () => {
     await seed(recordPath('r3'), record(SITE_A, 'u1'))
     await assertFails(deleteDoc(doc(db(asAdmin()), recordPath('r3'))))
+  })
+})
+
+describe('an assignment is the person’s own chase list', () => {
+  it('the person it names reads it', async () => {
+    await seed(assignmentPath('a1'), assignment('u1'))
+    await assertSucceeds(getDoc(doc(db(asEmployee(SITE_A.siteId)), assignmentPath('a1'))))
+  })
+
+  it('a colleague does not', async () => {
+    // There is no site on an assignment to scope by — a campaign targets a
+    // department, an entity or a region, none of which is a place — so the subject
+    // check is doing all of the work here.
+    await seed(assignmentPath('a2'), assignment('u7'))
+    await assertFails(getDoc(doc(db(asEmployee(SITE_A.siteId)), assignmentPath('a2'))))
+  })
+
+  it('an Admin reads any of them', async () => {
+    await seed(assignmentPath('a2'), assignment('u7'))
+    await assertSucceeds(getDoc(doc(db(asAdmin()), assignmentPath('a2'))))
+  })
+
+  it('and nobody may mark their own training complete from a client', async () => {
+    // The one that matters most in this fragment. Writing status:'completed' here
+    // would clear a mandatory obligation without the material ever being opened —
+    // the completion has to come from the write path that also creates the
+    // certification record.
+    await seed(assignmentPath('a1'), assignment('u1'))
+    await assertFails(
+      updateDoc(doc(db(asEmployee(SITE_A.siteId)), assignmentPath('a1')), {
+        status: 'completed',
+        updatedBy: 'u1',
+      }),
+    )
+  })
+
+  it('nor cancel one to make it disappear', async () => {
+    await seed(assignmentPath('a1'), assignment('u1'))
+    await assertFails(
+      updateDoc(doc(db(asAdmin()), assignmentPath('a1')), {
+        status: 'cancelled',
+        updatedBy: 'u1',
+      }),
+    )
+  })
+
+  it('nor create one from a client at all', async () => {
+    await assertFails(setDoc(doc(db(asAdmin()), assignmentPath('a9')), assignment('u7')))
+  })
+})
+
+describe('a request for a place', () => {
+  it('the learner reads their own', async () => {
+    await seed(requestPath('r1'), placeRequest('u1'))
+    await assertSucceeds(getDoc(doc(db(asEmployee(SITE_A.siteId)), requestPath('r1'))))
+  })
+
+  it('a colleague’s is not theirs to read', async () => {
+    await seed(requestPath('r2'), placeRequest('u7'))
+    await assertFails(getDoc(doc(db(asEmployee(SITE_A.siteId)), requestPath('r2'))))
+  })
+
+  it('and nobody may approve their own', async () => {
+    // Setting your own status to 'approved' would walk you into a sitting with a
+    // join link you were never given.
+    await seed(requestPath('r1'), placeRequest('u1'))
+    await assertFails(
+      updateDoc(doc(db(asEmployee(SITE_A.siteId)), requestPath('r1')), {
+        status: 'approved',
+        updatedBy: 'u1',
+      }),
+    )
+  })
+
+  it('nor raise one from a client', async () => {
+    await assertFails(
+      setDoc(doc(db(asEmployee(SITE_A.siteId)), requestPath('r9')), placeRequest('u1')),
+    )
   })
 })

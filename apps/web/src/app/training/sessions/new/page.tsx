@@ -10,7 +10,7 @@ import {
 import { ArrowLeft, CalendarPlus } from 'lucide-react'
 import { TrainingSessionForm } from '@/components/training-session-form'
 import { getPrincipal } from '@/server/session'
-import { courseOptions, listCourses, sessionSchema, trainingSites } from '@/server/training'
+import { classroomCourseOptions, listCourses, sessionSchema, trainingSites } from '@/server/training'
 import { createSessionAction } from '../../actions'
 
 export const dynamic = 'force-dynamic'
@@ -21,7 +21,7 @@ export const metadata = { title: 'Record a session · WEEHS' }
 //
 // ── Why the course picker is built by upgrading the schema, not by hand ──────
 //
-// `withCatalogueOptions` turns the shipped free-text `courseCode` field into a
+// `withCatalogueOptions` turns the shipped free-text `courseId` field into a
 // `select` over the live catalogue for the duration of this request, so the dropdown
 // and its "must be one of these" validation both come from the schema engine and both
 // come from the same list. A picker written in this page would be a second list of
@@ -86,7 +86,7 @@ export default async function NewSessionPage() {
     )
   }
 
-  const catalogue = courseOptions(courses)
+  const catalogue = classroomCourseOptions(courses)
 
   return (
     <main className="mx-auto max-w-2xl px-6 py-10">
@@ -118,7 +118,7 @@ export default async function NewSessionPage() {
         action={createSessionAction}
         // Options attached to the schema the form validates against, so the client and
         // the server are working from one list of course codes rather than two.
-        schema={withCatalogueOptions(schema, { courseCode: catalogue })}
+        schema={withCatalogueOptions(schema, { courseId: catalogue })}
         siteOptions={writable.map((site) => ({
           value: site.siteId,
           label: `${site.code} — ${site.name}`,

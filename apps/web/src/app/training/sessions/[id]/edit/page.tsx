@@ -12,7 +12,7 @@ import { TrainingSessionForm } from '@/components/training-session-form'
 import { getPrincipal } from '@/server/session'
 import {
   TrainingNotFound,
-  courseOptions,
+  classroomCourseOptions,
   getSession,
   listCourses,
   sessionSchema,
@@ -77,7 +77,7 @@ export default async function EditSessionPage({
     ])
     schema = rawSchema
     sites = readable
-    catalogue = courseOptions(courses.courses)
+    catalogue = classroomCourseOptions(courses.courses)
   } catch (error) {
     loadError = error instanceof Error ? error.message : 'Could not load the session form'
   }
@@ -117,30 +117,26 @@ export default async function EditSessionPage({
         <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-emerald-50 text-emerald-600">
           <CalendarCog size={20} strokeWidth={1.75} />
         </span>
-        Edit {session.courseTitle || session.courseCode || 'session'}
+        Edit {session.courseName || session.courseId || 'sitting'}
       </h1>
       <p className="mt-2 text-sm text-ink-600">
-        <span className="font-mono">{session.courseCode || '—'}</span>
-        {session.heldOn ? ` · held ${session.heldOn}` : ' · date not recorded'} ·{' '}
-        {session.status.replace(/_/g, ' ')}
+        {session.mode === 'online' ? 'Online' : session.siteName || 'In person'}
+        {session.validFrom && session.validTo
+          ? ` · ${session.validFrom} → ${session.validTo}`
+          : ' · dates not set'}
       </p>
 
       <p className="clay-inset mt-4 p-4 text-sm text-ink-600">
-        Changing the course or the date here does not touch the certifications recorded from this
-        session. Each one snapshotted its own outcome and expiry when it was issued, which is what
-        keeps a certificate meaning what it meant on the day.{' '}
-        <Link
-          href={{ pathname: '/training/records', query: { session: session.id } }}
-          className="font-semibold text-brand-700 underline decoration-dotted underline-offset-2"
-        >
-          Open this session&rsquo;s certification records
-        </Link>{' '}
-        to see them — you will need your keys unlocked, because every name in them is encrypted.
+        Changing the course or the dates here does not touch the certifications already logged.
+        Each one snapshotted its own expiry when it was issued, which is what keeps a certificate
+        meaning what it meant on the day. Switching this sitting between online and in person
+        clears whichever of the join link and the room the other mode does not use, so a room
+        booking can never be left carrying a stale video call.
       </p>
 
       <TrainingSessionForm
         action={updateSessionAction.bind(null, id)}
-        schema={withCatalogueOptions(schema, { courseCode: catalogue })}
+        schema={withCatalogueOptions(schema, { courseId: catalogue })}
         siteOptions={writable.map((site) => ({
           value: site.siteId,
           label: `${site.code} — ${site.name}`,

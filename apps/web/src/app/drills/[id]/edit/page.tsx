@@ -1,7 +1,14 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { ArrowLeft, Eye, Flame, Pencil, Scale, Siren, type LucideIcon } from 'lucide-react'
-import { CriteriaList, EvacuationTime, OutcomeBadge, ScheduleBadge } from '@/components/drill-badges'
+import {
+  CriteriaList,
+  EvacuationTime,
+  FiledOutcomeBadge,
+  OutcomeBadge,
+  ScheduleBadge,
+  ScoreBadge,
+} from '@/components/drill-badges'
 import { DrillForm } from '@/components/drill-form'
 import { StageControl } from '@/components/stage-control'
 import { getPrincipal } from '@/server/session'
@@ -15,8 +22,12 @@ import {
 } from '@/server/drills'
 import { updateDrillAction } from '../../actions'
 import {
+  DRILL_FIRE_SOURCE_LABELS,
+  DRILL_MEDICAL_INCIDENT_LABELS,
   canUpdateDrill,
   drillTarget,
+  isDrillFireSource,
+  isDrillMedicalIncidentType,
   summariseDrill,
   type MockDrill,
   type ModuleSchema,
@@ -28,14 +39,19 @@ export const dynamic = 'force-dynamic'
 // One drill: what was measured, whether it met its criteria, and where it is in the
 // pipeline.
 //
-// ── The result is shown before the form ──────────────────────────────────────
+// ── The derived result is shown before the form ──────────────────────────────
 //
 // Because it is derived from the record, not typed into it. Someone opening a drill
 // to add the debrief needs to see what the numbers they already entered add up to —
-// and, if it failed, which of the three criteria failed and by how much. The
-// reference had a manual Pass/Fail dropdown defaulting to 'Pass' beside an unrelated
-// checklist percentage, so a 20% drill filed as a pass saved silently. There is no
-// outcome field on this form at all.
+// and, if it failed, which of the three criteria failed and by how much.
+//
+// The FILED grade — the reference's Pass | Pass with actions | Fail, plus its protocol
+// score — sits in the form below, and its badge sits in the header beside the derived
+// one. Both are kept because the record now carries both. Nothing reconciles them:
+// the reference happily saved a 20%-scored drill filed as a pass, and this page does
+// not refuse that either. What it does is refuse to hide it — the two badges are
+// adjacent, differently worded, and the filed one is marked when the measurements
+// contradict it.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default async function EditDrillPage({
@@ -91,6 +107,13 @@ export default async function EditDrillPage({
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-ink-900">
               <span className="font-mono">{drill.ref}</span> — {drill.drillType}
+              {/* The scenario sub-type reads as part of the title rather than as a
+                  field below it: "Fire Emergency" and "Fire Emergency — Flammable
+                  Liquid / Fuel" are different rehearsals, and the heading is where
+                  somebody decides whether this is the record they wanted. */}
+              {subtypeLabel(drill) && (
+                <span className="text-ink-600"> — {subtypeLabel(drill)}</span>
+              )}
             </h1>
             <p className="mt-1 text-sm text-ink-600">
               {site ? `${site.code} — ${site.name}` : drill.siteId} · {drill.region} ·{' '}
@@ -101,6 +124,13 @@ export default async function EditDrillPage({
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <ScheduleBadge schedule={summary.schedule} />
           <OutcomeBadge outcome={summary.outcome} />
+          <FiledOutcomeBadge
+            outcome={summary.recordedOutcome}
+            disagrees={
+              summary.outcome.outcome === 'fail' && summary.recordedOutcome.startsWith('Pass')
+            }
+          />
+          <ScoreBadge score={summary.score} />
           <EvacuationTime seconds={summary.evacuationSeconds} target={summary.targetSeconds} />
         </div>
         <p className="mt-2 text-xs text-ink-600">
@@ -114,7 +144,9 @@ export default async function EditDrillPage({
         <p className="mb-3 mt-1 text-xs text-ink-600">
           Worked out from the measurements. Any one failure fails the drill — there is no partial
           pass, because a building that emptied quickly with people unaccounted for has not been
-          shown to work.
+          shown to work. The <strong>Outcome</strong> and <strong>Protocol score</strong> in the
+          form below are the grade the site files; they are recorded beside this, not instead of
+          it, and nothing forces the two to agree.
         </p>
         <div className="clay-inset p-4">
           <CriteriaList outcome={summary.outcome} />
@@ -169,6 +201,23 @@ export default async function EditDrillPage({
       )}
     </main>
   )
+}
+
+/**
+ * The scenario sub-type, as a person reads it.
+ *
+ * The stored value is the reference's id — `flammable-liquid` — and the reference's
+ * own label is carried separately in the domain, so this resolves one to the other.
+ * A value the domain does not recognise (an org widened the select) renders as itself
+ * rather than disappearing: an unfamiliar string in a heading is a question somebody
+ * can ask, where a silently dropped one is not.
+ */
+function subtypeLabel(drill: MockDrill): string {
+  if (isDrillFireSource(drill.fireSource)) return DRILL_FIRE_SOURCE_LABELS[drill.fireSource]
+  if (isDrillMedicalIncidentType(drill.medicalIncidentType)) {
+    return DRILL_MEDICAL_INCIDENT_LABELS[drill.medicalIncidentType]
+  }
+  return drill.fireSource || drill.medicalIncidentType || ''
 }
 
 /**

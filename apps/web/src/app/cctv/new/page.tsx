@@ -45,10 +45,11 @@ export default async function NewCameraPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink-900">Add a camera</h1>
           <p className="mt-1 text-sm text-ink-600">
-            The name is the camera’s permanent identity and cannot be changed afterwards. Two fields
-            do more work than they look: <strong>what it covers</strong> is what a footage request is
-            matched against, and <strong>which recorder it records to</strong> is how a whole rack
-            going down is reported as one fault instead of forty.
+            The name is the camera’s permanent identity and cannot be changed afterwards. Two
+            fields do more work than they look: <strong>Location</strong> is what a footage request
+            is matched against — optional, but a camera without it will not be found when somebody
+            needs what it saw — and <strong>Records to DVR</strong> is how a whole rack going down
+            is reported as one fault instead of forty.
           </p>
         </div>
       </header>

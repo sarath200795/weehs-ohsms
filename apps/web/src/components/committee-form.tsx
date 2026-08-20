@@ -31,7 +31,7 @@ import {
 // numbers all have to stay readable by the server, which is what judges quorum. So this
 // form can be a plain `<form action={…}>` and submits without JavaScript. The meeting
 // form cannot: its minutes are encrypted in the browser first. See
-// committee-meeting-form.tsx.
+// committee-meetings.tsx.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface CommitteeFormProps {

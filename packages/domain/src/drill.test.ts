@@ -8,9 +8,15 @@ import {
   DRILL_DEFAULT_INTERVAL_DAYS,
   DRILL_DUE_SOON_DAYS,
   DRILL_EVENT_TYPES,
+  DRILL_FIRE_SOURCES,
+  DRILL_FIRE_SOURCE_LABELS,
   DRILL_INTERVAL_DAYS,
+  DRILL_MEDICAL_INCIDENT_LABELS,
+  DRILL_MEDICAL_INCIDENT_TYPES,
   DRILL_MODULE_ID,
   DRILL_OUTCOME_LABELS,
+  DRILL_OUTCOME_UNRECORDED,
+  DRILL_RECORDED_OUTCOMES,
   DRILL_SCHEDULE_LABELS,
   DRILL_SCHEDULE_RANK,
   DRILL_SCHEDULE_STATES,
@@ -34,6 +40,9 @@ import {
   headcountVariance,
   intervalDaysFor,
   involvesMuster,
+  isDrillFireSource,
+  isDrillMedicalIncidentType,
+  isDrillRecordedOutcome,
   isDrillStage,
   isDrillType,
   siteDrillCadence,
@@ -78,6 +87,14 @@ const fire = (over: Partial<MockDrillInput> = {}): Partial<MockDrillInput> => ({
   entity: 'COCO',
   drillType: 'Fire Emergency',
   eventType: 'Mock Drill',
+  // The reference's scenario sub-type, stored as its id. A fire drill asks for one;
+  // the medical sibling stays blank, and validateDrill refuses it if it does not.
+  fireSource: 'electrical-panel',
+  medicalIncidentType: '',
+  // The grade the site filed and the protocol score, distinct from the outcome
+  // drillOutcome derives from the measurements below.
+  outcome: 'Pass',
+  score: 100,
   plannedDate: shift(-10),
   conductedDate: shift(-10),
   incidentCommander: 'u_cm',
@@ -103,6 +120,9 @@ const lockdown = (over: Partial<MockDrillInput> = {}): Partial<MockDrillInput> =
   fire({
     ref: 'MD-site_a-2026-0002',
     drillType: 'Armed Aggressor',
+    // The fire source goes with the fire scenario. Leaving it on a lockdown drill is
+    // a record whose scenario and content disagree, which validateDrill refuses.
+    fireSource: '',
     evacuationSeconds: null,
     targetEvacuationSeconds: null,
     assemblyPoint: '',
@@ -121,6 +141,11 @@ const planned = (over: Partial<MockDrillInput> = {}): Partial<MockDrillInput> =>
     headcountExpected: null,
     headcountAccounted: null,
     assemblyPointVerified: false,
+    // Ungraded and unscored, which is what a drill that has not happened looks like.
+    // The reference had no such state — every one of its records was created after
+    // the fact, already graded.
+    outcome: '',
+    score: null,
     observations: '',
     lessonsLearned: '',
     status: 'planned',
@@ -180,6 +205,46 @@ describe('module identity', () => {
       'Security',
       'Public Relation',
     ])
+  })
+
+  it('files the grade under the reference’s own three strings, unnormalised', () => {
+    // Display labels used as stored values — spaces, capitals and all. This assertion
+    // is the pair of the list in rules/51-drills.rules, which re-spells them: a rule
+    // testing a string no record carries DENIES rather than errors, so if this test
+    // is ever changed the rule has to change in the same commit.
+    expect([...DRILL_RECORDED_OUTCOMES]).toEqual(['Pass', 'Pass with actions', 'Fail'])
+    expect(DRILL_OUTCOME_UNRECORDED).toBe('Unrecorded')
+
+    expect(isDrillRecordedOutcome('Pass with actions')).toBe(true)
+    // Case-sensitively. 'pass' would be refused one layer down by the rules, so it
+    // must be refused here where the message can say why.
+    expect(isDrillRecordedOutcome('pass')).toBe(false)
+    expect(isDrillRecordedOutcome('pass_with_actions')).toBe(false)
+    expect(isDrillRecordedOutcome(null)).toBe(false)
+  })
+
+  it('carries the two scenario sub-types as ids, with the reference’s labels beside them', () => {
+    // The only two fields in the module where the stored value is not the label.
+    expect([...DRILL_FIRE_SOURCES]).toEqual([
+      'electrical-panel',
+      'flammable-liquid',
+      'solid-material',
+      'vehicle-equipment',
+      'other',
+    ])
+    expect(DRILL_FIRE_SOURCE_LABELS['flammable-liquid']).toBe('Flammable Liquid / Fuel')
+
+    expect([...DRILL_MEDICAL_INCIDENT_TYPES]).toEqual([
+      'cardiac-arrest',
+      'fracture',
+      'heart-attack',
+    ])
+    expect(DRILL_MEDICAL_INCIDENT_LABELS['fracture']).toBe('Fracture / Suspected Fracture')
+
+    expect(isDrillFireSource('electrical-panel')).toBe(true)
+    expect(isDrillFireSource('Electrical Panel / Wiring')).toBe(false)
+    expect(isDrillMedicalIncidentType('heart-attack')).toBe(true)
+    expect(isDrillMedicalIncidentType('stroke')).toBe(false)
   })
 
   it('recognises its own types and stages, and nothing else', () => {
@@ -714,11 +779,39 @@ describe('drillOutcome', () => {
     expect(nothing.outcome).toBe('not_assessed')
   })
 
-  it('offers exactly three outcomes — "pass with actions" is not a grade', () => {
-    // It is a statement about follow-up, not about the drill's result, and having it
-    // as a third grade is part of how the reference let a 20% drill be filed as a
-    // pass. Follow-up lives in the Action Tracker.
+  it('derives exactly three results, and they are NOT the three the site files', () => {
+    // This test used to assert that "pass with actions" was not a grade at all. It is
+    // one now — the record stores the reference's Pass | Pass with actions | Fail —
+    // and the claim it is rewritten to make is the one that still holds: the DERIVED
+    // vocabulary is a different set of strings on a different axis, and nothing maps
+    // one onto the other.
+    //
+    // 'Pass with actions' is deliberately absent here. It is a statement about
+    // follow-up, not about whether the building emptied in time, and there is nothing
+    // in the three measured criteria that could produce it. Follow-up lives in the
+    // Action Tracker; the filed grade lives on the record.
     expect(Object.keys(DRILL_OUTCOME_LABELS).sort()).toEqual(['fail', 'not_assessed', 'pass'])
+
+    // The two vocabularies share no member, in either direction, which is what keeps
+    // a call site from reading one where it meant the other.
+    for (const derived of Object.keys(DRILL_OUTCOME_LABELS)) {
+      expect(DRILL_RECORDED_OUTCOMES as readonly string[], derived).not.toContain(derived)
+    }
+    for (const filed of DRILL_RECORDED_OUTCOMES) {
+      expect(Object.keys(DRILL_OUTCOME_LABELS), filed).not.toContain(filed)
+    }
+  })
+
+  it('does not let the filed grade change what the measurements say', () => {
+    // The reference's failure mode, reproduced deliberately and then contained: a
+    // drill can be filed as 'Pass' with people unaccounted for, and it saves. What
+    // must not happen is the filed grade LEAKING into the derived one, because the
+    // derived one is what the programme sorts and the dashboard counts.
+    const filedAsPass = drillOutcome(asDrill(fire({ outcome: 'Pass', headcountAccounted: 80 })))
+    expect(filedAsPass.outcome).toBe('fail')
+
+    const filedAsFail = drillOutcome(asDrill(fire({ outcome: 'Fail' })))
+    expect(filedAsFail.outcome).toBe('pass')
   })
 
   it('treats a zero evacuation time as a measurement, not as absent', () => {
@@ -902,7 +995,59 @@ describe('summariseDrillProgramme', () => {
     const stats = summariseDrillProgramme([])
     expect(stats.total).toBe(0)
     expect(stats.meanEvacuationSeconds).toBeNull()
+    expect(stats.meanScore).toBeNull()
     expect(stats.bySchedule.overdue).toBe(0)
+    // The three shipped grades are seeded at zero rather than omitted: a missing
+    // bucket reads on a chart as "not measured", which is the opposite of "no drill
+    // was ever filed as a failure".
+    expect(stats.byRecordedOutcome).toEqual({ Pass: 0, 'Pass with actions': 0, Fail: 0 })
+  })
+
+  it('tallies the filed grades separately from the derived ones', () => {
+    // Same four rows. `byOutcome` reads the measurements; `byRecordedOutcome` reads
+    // what the site typed. Row D fails on its headcount and is still filed as a pass,
+    // which is the reference's behaviour reproduced — and the reason both tallies are
+    // published rather than one.
+    const stats = summariseDrillProgramme(rows)
+    expect(stats.byOutcome.fail).toBe(1)
+    expect(stats.byRecordedOutcome['Pass']).toBe(4)
+    expect(stats.byRecordedOutcome['Fail']).toBe(0)
+  })
+
+  it('buckets an ungraded drill under Unrecorded rather than dropping it', () => {
+    const stats = summariseDrillProgramme([
+      summariseDrill(asDrill(fire({ ref: 'A', outcome: 'Pass with actions' })), TODAY),
+      summariseDrill(asDrill(planned({ ref: 'B' })), TODAY),
+      // Whitespace is not a grade. Trimmed to blank so a stray space cannot open a
+      // fourth bucket that looks like a fourth outcome.
+      summariseDrill(asDrill(fire({ ref: 'C', outcome: '   ' })), TODAY),
+    ])
+    expect(stats.byRecordedOutcome['Pass with actions']).toBe(1)
+    expect(stats.byRecordedOutcome[DRILL_OUTCOME_UNRECORDED]).toBe(2)
+  })
+
+  it('means the protocol score only over drills that actually happened', () => {
+    const stats = summariseDrillProgramme([
+      summariseDrill(asDrill(fire({ ref: 'A', score: 100 })), TODAY),
+      summariseDrill(asDrill(fire({ ref: 'B', score: 50 })), TODAY),
+      // Scored but never conducted: excluded, for the same reason as the evacuation
+      // mean. A number typed against a drill nobody ran is not a measurement.
+      summariseDrill(
+        asDrill(fire({ ref: 'C', plannedDate: shift(-3), conductedDate: null, score: 100 })),
+        TODAY,
+      ),
+    ])
+    expect(stats.meanScore).toBe(75)
+  })
+
+  it('treats a zero score as a measurement, not as absent', () => {
+    // The same trap the evacuation time falls into: a truthiness test would drop a
+    // drill where nothing on the protocol was done, which is the worst drill there is.
+    const stats = summariseDrillProgramme([
+      summariseDrill(asDrill(fire({ ref: 'A', score: 0 })), TODAY),
+      summariseDrill(asDrill(fire({ ref: 'B', score: 100 })), TODAY),
+    ])
+    expect(stats.meanScore).toBe(50)
   })
 })
 
@@ -1112,6 +1257,78 @@ describe('validateDrill — scenario coherence', () => {
   })
 })
 
+describe('validateDrill — the filed grade and the scenario sub-types', () => {
+  it('accepts each of the three grades, spelled exactly', () => {
+    for (const outcome of DRILL_RECORDED_OUTCOMES) {
+      expect(validateDrill(fire({ outcome }), TODAY), outcome).toEqual([])
+    }
+  })
+
+  it('refuses a normalised or lower-cased grade rather than accepting it quietly', () => {
+    // The rules fragment re-spells these three literals, so a value accepted here and
+    // refused there would present to the user as a save that silently does nothing.
+    for (const outcome of ['pass', 'PASS', 'pass_with_actions', 'Passed']) {
+      expect(fields(validateDrill(fire({ outcome }), TODAY)), outcome).toEqual(['outcome'])
+    }
+  })
+
+  it('requires a grade once the drill has been conducted', () => {
+    // The one place the reference's requiredness could not be copied to the field: it
+    // has no planned stage, so its select can be required outright. Ours moves the
+    // requirement to the lifecycle instead.
+    expect(fields(validateDrill(fire({ outcome: '' }), TODAY))).toEqual(['outcome'])
+    expect(validateDrill(planned({ outcome: '' }), TODAY)).toEqual([])
+  })
+
+  it('refuses a grade or a score BEFORE the drill has happened', () => {
+    // The half that protects something: a record sitting at `planned` filed as a pass
+    // would count towards the site's record having proved nothing.
+    expect(fields(validateDrill(planned({ outcome: 'Pass' }), TODAY))).toEqual(['outcome'])
+    expect(fields(validateDrill(planned({ score: 100 }), TODAY))).toEqual(['score'])
+  })
+
+  it('keeps the score whole and within 0–100', () => {
+    expect(validateDrill(fire({ score: 0 }), TODAY)).toEqual([])
+    expect(validateDrill(fire({ score: 100 }), TODAY)).toEqual([])
+    expect(fields(validateDrill(fire({ score: 87.5 }), TODAY))).toEqual(['score'])
+    expect(fields(validateDrill(fire({ score: -1 }), TODAY))).toEqual(['score'])
+    // The upper bound is the schema validator's job, the same split as every other
+    // numeric range on this record — this checks only that the two do not overlap.
+    expect(validateDrill(fire({ score: 400 }), TODAY)).toEqual([])
+  })
+
+  it('accepts a fire source on a fire drill and refuses it anywhere else', () => {
+    expect(validateDrill(fire({ fireSource: 'flammable-liquid' }), TODAY)).toEqual([])
+    expect(
+      fields(validateDrill(fire({ drillType: 'Chemical Spill', fireSource: 'other' }), TODAY)),
+    ).toEqual(['fireSource'])
+  })
+
+  it('refuses a fire source spelled as its label rather than its id', () => {
+    // The reference stores the id. A record carrying the label would read as an
+    // unknown source everywhere the label is resolved from it.
+    expect(fields(validateDrill(fire({ fireSource: 'Flammable Liquid / Fuel' }), TODAY))).toEqual([
+      'fireSource',
+    ])
+  })
+
+  it('accepts a medical incident type on a medical drill only', () => {
+    const medical = fire({
+      drillType: 'Medical Emergency',
+      fireSource: '',
+      medicalIncidentType: 'cardiac-arrest',
+      evacuationSeconds: null,
+      targetEvacuationSeconds: null,
+      assemblyPoint: '',
+      assemblyPointVerified: false,
+    })
+    expect(validateDrill(medical, TODAY)).toEqual([])
+    expect(
+      fields(validateDrill(fire({ medicalIncidentType: 'fracture' }), TODAY)),
+    ).toEqual(['medicalIncidentType'])
+  })
+})
+
 describe('validateDrill — what a conducted drill must carry', () => {
   it('requires both headcounts once it has happened', () => {
     const errors = fields(
@@ -1176,6 +1393,12 @@ describe('the drills schema', () => {
       'assemblyPointVerified',
       'observations',
       'lessonsLearned',
+      // The reference's own fields, carried across: the filed grade, the protocol
+      // score and the two scenario sub-types.
+      'outcome',
+      'score',
+      'fireSource',
+      'medicalIncidentType',
     ]) {
       expect(keys.has(key), key).toBe(true)
     }
@@ -1196,6 +1419,87 @@ describe('the drills schema', () => {
     expect(DRILL_FIELDS.find((f) => f.key === 'teamsAlerted')?.options).toEqual([
       ...EMERGENCY_TEAMS,
     ])
+  })
+
+  it('offers the filed grades and both sub-types as the reference stores them', () => {
+    // The select options ARE the stored values in this engine — there is no key/label
+    // pair — so this is the assertion that the form writes 'Pass with actions' and not
+    // a normalised variant of it.
+    expect(DRILL_FIELDS.find((f) => f.key === 'outcome')?.options).toEqual([
+      ...DRILL_RECORDED_OUTCOMES,
+    ])
+    expect(DRILL_FIELDS.find((f) => f.key === 'fireSource')?.options).toEqual([
+      ...DRILL_FIRE_SOURCES,
+    ])
+    expect(DRILL_FIELDS.find((f) => f.key === 'medicalIncidentType')?.options).toEqual([
+      ...DRILL_MEDICAL_INCIDENT_TYPES,
+    ])
+  })
+
+  it('shows each scenario sub-type for its own scenario and for no other', () => {
+    for (const drillType of DRILL_TYPES) {
+      const shown = visibleFields(DRILL_SCHEMA, { drillType }).map((f) => f.key)
+      expect(shown.includes('fireSource'), drillType).toBe(drillType === 'Fire Emergency')
+      expect(shown.includes('medicalIncidentType'), drillType).toBe(
+        drillType === 'Medical Emergency',
+      )
+    }
+  })
+
+  it('makes each sub-type required only for the scenario that shows it', () => {
+    // required + visibleWhen, the same idiom the assembly point uses. It reproduces
+    // the reference's 'Select the source of fire' check exactly: shown only for the
+    // fire scenario, and enforced only then.
+    expect(DRILL_FIELDS.find((f) => f.key === 'fireSource')?.required).toBe(true)
+    expect(DRILL_FIELDS.find((f) => f.key === 'medicalIncidentType')?.required).toBe(true)
+
+    expect(
+      validateAgainstSchema(DRILL_SCHEMA, {
+        drillType: 'Fire Emergency',
+        eventType: 'Mock Drill',
+        siteId: 'site_a',
+        incidentCommander: 'u_cm',
+        assemblyPoint: 'Car park',
+      }).map((e) => e.field),
+    ).toEqual(['fireSource'])
+
+    expect(
+      validateAgainstSchema(DRILL_SCHEMA, {
+        drillType: 'Medical Emergency',
+        eventType: 'Mock Drill',
+        siteId: 'site_a',
+        incidentCommander: 'u_cm',
+      }).map((e) => e.field),
+    ).toEqual(['medicalIncidentType'])
+  })
+
+  it('leaves the outcome optional at the FIELD level, and says why in validateDrill', () => {
+    // The reference marks it required and pre-fills 'Pass'. Requiring it here would
+    // make a drill unschedulable without grading it first — see the check in
+    // validateDrill, which requires it the moment a conducted date appears.
+    expect(DRILL_FIELDS.find((f) => f.key === 'outcome')?.required).toBe(false)
+    expect(
+      validateAgainstSchema(DRILL_SCHEMA, {
+        drillType: 'Armed Aggressor',
+        eventType: 'Mock Drill',
+        siteId: 'site_a',
+        incidentCommander: 'u_cm',
+      }),
+    ).toEqual([])
+  })
+
+  it('caps the protocol score at a percentage', () => {
+    const score = DRILL_FIELDS.find((f) => f.key === 'score')
+    expect(score?.validation).toEqual({ min: 0, max: 100 })
+    expect(
+      validateAgainstSchema(DRILL_SCHEMA, {
+        drillType: 'Armed Aggressor',
+        eventType: 'Mock Drill',
+        siteId: 'site_a',
+        incidentCommander: 'u_cm',
+        score: 140,
+      }).map((e) => e.field),
+    ).toEqual(['score'])
   })
 
   it('keeps every field plain — nothing is sealed', () => {
@@ -1267,6 +1571,8 @@ describe('the drills schema', () => {
         incidentCommander: 'u_cm',
       }),
     ).toEqual([])
+    // A fire drill now reports two conditionally-required gaps, not one: the fire
+    // source arrived with the reference's scenario sub-type and uses the same idiom.
     expect(
       validateAgainstSchema(DRILL_SCHEMA, {
         drillType: 'Fire Emergency',
@@ -1274,7 +1580,7 @@ describe('the drills schema', () => {
         siteId: 'site_a',
         incidentCommander: 'u_cm',
       }).map((e) => e.field),
-    ).toEqual(['assemblyPoint'])
+    ).toEqual(['fireSource', 'assemblyPoint'])
   })
 
   it('passes the schema validator for a form-shaped submission', () => {
@@ -1294,6 +1600,9 @@ describe('the drills schema', () => {
         headcountAccounted: 84,
         assemblyPoint: 'Car park — north gate',
         assemblyPointVerified: true,
+        fireSource: 'electrical-panel',
+        outcome: 'Pass with actions',
+        score: 83,
         observations: 'Fine.',
         lessonsLearned: '',
       }),

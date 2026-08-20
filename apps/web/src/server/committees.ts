@@ -20,10 +20,11 @@ import { asc, desc, isIn, type Repository } from '@weehs/ports'
 import {
   COMMITTEE_COLLECTION,
   COMMITTEE_MODULE_ID,
-  COMMITTEE_SCHEMA,
+  DEFAULT_MEETING_TYPE,
+  EXTERNAL_ATTENDEE_DEPT,
+  EXTERNAL_ATTENDEE_ROLE,
   MEETINGS_SUBCOLLECTION,
   MEETING_MODULE_ID,
-  MEETING_SCHEMA,
   blankAttendance,
   canCreateCommittee,
   canDissolveCommittee,
@@ -158,26 +159,36 @@ const asTarget = (site: Pick<Site, 'siteId' | 'region' | 'entity'>): RecordTarge
 
 // ── Schemas ──────────────────────────────────────────────────────────────────
 //
-// ── Why there is a fallback here and not in the equipment module ─────────────
+// Both come from the registry: `...COMMITTEE_SCHEMAS` is spread into DEFAULT_SCHEMAS,
+// so `getSchema` returns the org's stored override or the registered default, and the
+// `| null` in its signature is for module ids the registry does not know — which these
+// two are not.
 //
-// `getSchema` returns the org's stored override, or `defaultSchemaFor(moduleId)` from
-// DEFAULT_SCHEMAS. This module's two default schemas are not in DEFAULT_SCHEMAS yet —
-// schema-defaults.ts is owned by the integration step (see the registration notes in
-// packages/domain/src/schemas/committee.ts) — so `defaultSchemaFor` returns null and
-// the forms would render empty, which looks like a broken module rather than an
-// unconfigured one.
-//
-// So the module's own shipped schema is the last resort. Once
-// `...COMMITTEE_SCHEMAS` is spread into DEFAULT_SCHEMAS these two `??` clauses become
-// dead and should be deleted; leaving them would mean an org that resets its schema
-// silently gets this file's copy instead of the registry's.
+// An earlier version of this file fell back to `?? COMMITTEE_SCHEMA`, its own imported
+// copy, from before the module was registered. That fallback is gone: it could no
+// longer fire, and if it ever did it would mean an org that RESET its schema silently
+// got a second, forkable definition instead of the registry's — the exact drift the
+// schema engine exists to prevent. So a missing schema THROWS instead, which is a
+// diagnosable failure rather than a quiet fork.
+
+async function requireSchema(principal: Principal, moduleId: string): Promise<ModuleSchema> {
+  const schema = await getSchema(principal, moduleId)
+  if (!schema) {
+    throw new Error(
+      `No schema is registered for "${moduleId}". The committee module cannot render or ` +
+        `validate a form without one — check that COMMITTEE_SCHEMAS is spread into ` +
+        `DEFAULT_SCHEMAS.`,
+    )
+  }
+  return schema
+}
 
 export async function getCommitteeSchema(principal: Principal): Promise<ModuleSchema> {
-  return (await getSchema(principal, COMMITTEE_MODULE_ID)) ?? COMMITTEE_SCHEMA
+  return requireSchema(principal, COMMITTEE_MODULE_ID)
 }
 
 export async function getMeetingSchema(principal: Principal): Promise<ModuleSchema> {
-  return (await getSchema(principal, MEETING_MODULE_ID)) ?? MEETING_SCHEMA
+  return requireSchema(principal, MEETING_MODULE_ID)
 }
 
 // ── Reads ────────────────────────────────────────────────────────────────────
@@ -719,11 +730,28 @@ const attendanceFrom = (value: unknown): AttendanceEntry[] => {
   return value.map((row) => {
     const entry = (row ?? {}) as Record<string, unknown>
     const memberId = entry['memberId']
+    const isGuest = !(typeof memberId === 'string' && memberId !== '')
     return {
-      memberId: typeof memberId === 'string' && memberId !== '' ? memberId : null,
+      memberId: isGuest ? null : (memberId as string),
       name: typeof entry['name'] === 'string' ? entry['name'].trim() : '',
       present: entry['present'] === true,
       apology: typeof entry['apology'] === 'string' ? entry['apology'].trim() : '',
+      // A guest's role defaults to the reference's external-contractor wording rather
+      // than to blank. A row with no memberId IS somebody from outside the committee,
+      // and a nameless-affiliation line on a signed attendance roster is exactly the
+      // gap this field was added to close.
+      role:
+        typeof entry['role'] === 'string' && entry['role'].trim() !== ''
+          ? entry['role'].trim()
+          : isGuest
+            ? EXTERNAL_ATTENDEE_ROLE
+            : '',
+      dept:
+        typeof entry['dept'] === 'string' && entry['dept'].trim() !== ''
+          ? entry['dept'].trim()
+          : isGuest
+            ? EXTERNAL_ATTENDEE_DEPT
+            : '',
     }
   })
 }
@@ -776,10 +804,15 @@ function buildMeetingInput(
     schemaVersion: schema.version,
 
     kind: (text(pick('kind')) ?? 'regular') as Meeting['kind'],
+    // Defaulted rather than blanked, matching the reference's form, which opens on
+    // 'HSE Committee Meeting'. A blank would be refused by validateMeeting and by the
+    // rules alike — the category is required — but a default that is also the most
+    // common answer is the one that does not make every save an error first.
+    type: (text(pick('type')) ?? DEFAULT_MEETING_TYPE) as Meeting['type'],
     heldOn: text(pick('heldOn')) ?? '',
     startTime: text(pick('startTime')) ?? '',
     venue: text(pick('venue')) ?? '',
-    agenda: text(pick('agenda')) ?? '',
+    subject: text(pick('subject')) ?? '',
     preRequisites: text(pick('preRequisites')) ?? '',
     // Envelope strings. Passed through untouched — trimming ciphertext would corrupt it.
     minutes: typeof pick('minutes') === 'string' ? (pick('minutes') as string) : '',

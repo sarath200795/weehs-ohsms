@@ -7,14 +7,30 @@
     //
     // ── Why the two halves have different rules ──────────────────────────────
     //
-    // A camera is infrastructure: where it is, what it covers, whether it is
-    // recording. Site admins maintain that, so `canWriteRecord` applies.
+    // A camera is infrastructure: where it is, what it records to, what it last
+    // said about itself. Site admins maintain that, so `canWriteRecord` applies.
     //
     // A footage request is a request to look at people. Its justification and the
     // person it would be released to are sealed client-side, which means a rule
     // cannot inspect them — so the only safe posture is to let the server own the
     // write entirely. A client that could create its own approved footage request
     // could authorise itself to view recordings of staff.
+    //
+    // ── No status literal is tested here, and that is on purpose ─────────────
+    //
+    // A camera's `status` is one of exactly three values — 'online', 'offline',
+    // 'unknown' — and none of them is a permission boundary: whoever may edit the
+    // camera may say what it last reported, because that is what walking the round
+    // produces. Writing the enum into a rule would add a condition that DENIES
+    // silently the day the vocabulary shifts, which is a worse failure than the one
+    // it prevents (the server's validateCamera already refuses an unknown value
+    // with a message).
+    //
+    // The module has no lifecycle, no approval and no stage on the camera at all,
+    // so there is no transition for a rule to police either. An earlier version of
+    // this module invented one (in_service / fault_reported / under_repair /
+    // decommissioned); nothing in these rules ever referred to it, which is the one
+    // piece of luck in its removal.
     // ─────────────────────────────────────────────────────────────────────────
 
     match /organizations/{orgId}/cctvCameras/{cameraId} {
@@ -36,9 +52,22 @@
 
       allow delete: if false;
 
-      // Health checks are the evidence a camera was verified as working. Append-only
-      // from a client's point of view: a failed check that can be edited away is
-      // worth less than no check at all.
+      // ── A subcollection nothing writes ─────────────────────────────────────
+      //
+      // Health checks are stored INLINE on the camera document as `checks[]`, not
+      // here. This block is kept closed rather than removed because the path is
+      // reachable and an open one would be a place to park unaudited documents
+      // under a record the whole org can read.
+      //
+      // Stated plainly, because it is a real gap: append-only for `checks[]` is
+      // enforced by apps/web/src/server/cctv.ts and NOT by these rules. A rule
+      // cannot express "the array grew by one and the earlier entries are
+      // untouched" without comparing every element, and `allow update` above is
+      // what a site admin needs in order to edit the camera at all. A client
+      // writing directly could rewrite the log. Recorded as a follow-up: the fix is
+      // to move `checks[]` back into this subcollection with `allow create: if
+      // canWriteRecord(...)` and `allow update, delete: if false`, which is the only
+      // shape that makes append-only enforceable at this layer.
       match /healthChecks/{checkId} {
         allow read: if inOrg(orgId);
         allow write: if false;

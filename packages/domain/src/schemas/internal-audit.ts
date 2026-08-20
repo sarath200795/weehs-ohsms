@@ -24,11 +24,20 @@
 //   tells an organisation whether its management system is improving. Sealing them
 //   would leave the module unable to answer its own central question.
 //
-//   SEALED (encrypted:general) — `description`, `evidence` and `rootCause`. A
-//   nonconformity narrative routinely names the person who did not follow the
-//   procedure, quotes what they said in the interview, and asserts fault before
-//   anything is verified. That is a disciplinary record in all but name, and the
-//   platform operator has no business being able to read it.
+//   SEALED (encrypted:general) — `description`, `evidence`, `rootCause`,
+//   `correction` and `capa`. A nonconformity narrative routinely names the person
+//   who did not follow the procedure, quotes what they said in the interview, and
+//   asserts fault before anything is verified. That is a disciplinary record in all
+//   but name, and the platform operator has no business being able to read it. The
+//   auditee's half reads the same way: "the supervisor had not been trained and has
+//   now been" is an allegation about a named individual, so `correction` and `capa`
+//   are sealed alongside the cause analysis they accompany. They are new fields,
+//   replicated from the reference, and they arrive sealed rather than plain.
+//
+//   PLAIN, on the response — `owner` and `targetDate`. Both are what a CAPA
+//   register filters, groups and sorts by, and "overdue" is a comparison against a
+//   date that ciphertext cannot support. Same decision the Action Tracker makes
+//   about the same two questions.
 //
 // The seal is APPLIED, not merely declared: apps/web/src/components/
 // audit-findings-panel.tsx validates in full and then calls `sealForWrite` before
@@ -43,6 +52,34 @@
 // and is wrapped only to Admin, Region Admin and Entity Admin; sealing audit
 // findings under it would mean a Site Admin could raise a finding and never read
 // it back, which makes an audit programme unrunnable at the site being audited.
+//
+// ── What the reference captures and this schema still cannot ─────────────────
+//
+// The fields, labels, types and option VALUES below are the reference's, taken
+// from its Auditor Workplace and Auditee Workplace forms. Three things it captures
+// have no equivalent here, and all three need something outside this module:
+//
+//   1. THE EXECUTION MATRIX. The reference's plan carries a repeating table —
+//      auditor, auditee, department, area, aspect, DATE and TIME per row — so one
+//      plan sends several auditors to several areas on several days. FIELD_TYPES
+//      in schema.ts has no repeating-table type and no `time` type, so `dept`,
+//      `area` and `aspect` are single fields on a single audit here. Adding the
+//      matrix means registering a `table` field type and a renderer; both live in
+//      files this module does not own.
+//
+//   2. EVIDENCE AS AN ATTACHMENT. The reference reads a PDF or image with
+//      FileReader and stores the base64 data URL on the document (10MB cap,
+//      `^(image/.*|application/pdf)$`). `evidence` here stays a SEALED textarea
+//      describing what was seen, because the platform's `file` field type has no
+//      upload path wired and because declassifying a narrative to store a blob
+//      would break the sealing rule this module is built on.
+//
+//   3. PERSISTENCE OF THE NEW CAPA FIELDS. `correction`, `capa`, `owner` and
+//      `targetDate` are captured and validated, but `recordFindingResponse` in
+//      apps/web/src/server/audits.ts writes only `rootCause` and `actionRef`. That
+//      whitelist has to grow by four keys or the auditee's answers are validated
+//      and then dropped. Flagged loudly here because a field that is captured and
+//      silently discarded is worse than one that was never added.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
@@ -50,6 +87,7 @@ import {
   AUDIT_STANDARDS,
   AUDIT_STATUSES,
   AUDIT_TYPES,
+  DEFAULT_AUDIT_STANDARD,
   FINDING_MODULE_ID,
   FINDING_SEVERITIES,
   FINDING_STATES,
@@ -101,12 +139,17 @@ const f = (
  *
  * These are stage SLAs for the AUDIT: how long the whole audit may sit in a
  * stage. They are intentionally not the same numbers as RESPONSE_DAYS_BY_TYPE,
- * which is the deadline for ONE finding. An audit gets 15 days in `response`
+ * which is the deadline for ONE finding. An audit gets 15 days in `Reported`
  * while an individual major nonconformity inside it must be answered in 7 — the
  * audit is not late until the last finding is, but a major NC is late on its own
  * schedule. Two different questions, so two different clocks.
  *
- * `closed` has no SLA: a closed audit is not waiting for anything.
+ * The keys are the reference's Title Case status literals, spaces and all,
+ * because slaDays is keyed BY STATUS. That is the second place the replicated
+ * label-as-value decision has to be spelled out by hand; AUDIT_STATUSES' header
+ * records the cost.
+ *
+ * `Closed` has no SLA: a closed audit is not waiting for anything.
  */
 const AUDIT_GRANULARITY: GranularityConfig = {
   // `site` and not `zone`: an audit is scoped to a management system at a site,
@@ -115,7 +158,7 @@ const AUDIT_GRANULARITY: GranularityConfig = {
   captureLevel: 'site',
   classifications: [...AUDIT_TYPES],
   workflow: [...AUDIT_STATUSES],
-  slaDays: { planned: 30, fieldwork: 5, response: 15, verification: 21 },
+  slaDays: { Planned: 30, Reported: 15, 'Submitted for Verification': 21 },
   // Per-site and yearly, like incidents: an audit programme is reported per site
   // per year, and `IA-BLR001-2026-004` is what gets quoted in a certification
   // visit. `IA` rather than `AUD` to avoid being read as the audit TRAIL.
@@ -131,12 +174,29 @@ const AUDIT_FIELDS: FieldDefinition[] = [
     options: AUDIT_GRANULARITY.classifications,
     help: 'A follow-up audit exists to verify earlier corrective actions worked.',
   }),
-  f('standard', 'Audited against', {
-    type: 'select',
-    required: true,
+  // ── Free text, and it used to be a select ────────────────────────────────
+  //
+  // The reference renders `standard` as an `<input maxLength={500}>` seeded with
+  // "ISO 45001:2018" and never validates it, so an org can audit against anything
+  // it writes down. Replicating that gives up the closed vocabulary this field had
+  // — and with it the register's ability to filter reliably by standard, since two
+  // people will type "ISO45001" and "ISO 45001:2018". AUDIT_STANDARDS survives as
+  // the suggestion set named in the help text rather than as an enforced list.
+  f('standard', 'Standard', {
     order: 20,
     group: 'Programme',
-    options: [...AUDIT_STANDARDS],
+    help: `Defaults to ${DEFAULT_AUDIT_STANDARD}. Others in common use: ${AUDIT_STANDARDS.slice(1).join('; ')}.`,
+    validation: { maxLength: 500 },
+  }),
+  // The reference's "Standard / Criteria Applied", captured on the finding record
+  // rather than the plan — the auditor narrows the standard to what they actually
+  // audited against ("ISO 45001:2018 Clause 8.1"). It sits on the audit here
+  // because we have one record where the reference has two.
+  f('criteria', 'Standard / Criteria Applied', {
+    order: 25,
+    group: 'Programme',
+    help: 'e.g. ISO 45001:2018 Clause 8.1. Narrower than the standard itself.',
+    validation: { maxLength: 500 },
   }),
   // Top-level clauses only. Asking an audit programme to tick 35 subclauses
   // produces a form nobody fills in honestly; findings are raised against the
@@ -160,19 +220,48 @@ const AUDIT_FIELDS: FieldDefinition[] = [
     validation: { maxLength: 2000 },
   }),
   f('siteId', 'Site', { type: 'site', required: true, order: 50, group: 'Where' }),
-  f('departmentOrArea', 'Department, area or process', {
-    order: 60,
+  // The reference's optional line under the site picker: a building, gate or point
+  // inside the site that the site register does not model.
+  f('centerCode', 'Center / Point', {
+    order: 55,
     group: 'Where',
-    help: 'Often a process rather than a place — “procurement”, “contractor management”.',
+    help: 'Optional. A building, gate or point within the site.',
     validation: { maxLength: 500 },
   }),
-  f('plannedStartDate', 'Planned start', {
+  // ── dept / area / aspect, and why they are three fields ──────────────────
+  //
+  // Three columns of the reference's execution matrix, flattened. It captured them
+  // per ROW, so one plan could send four auditors to four areas; we have no
+  // repeating-table field type, so one audit covers one of each. Keys and labels
+  // are the reference's ("Department", "Area", "Aspect / Process") so an imported
+  // historical row lands in the right place.
+  f('dept', 'Department', {
+    order: 60,
+    group: 'Where',
+    validation: { maxLength: 500 },
+  }),
+  f('area', 'Area', {
+    order: 62,
+    group: 'Where',
+    validation: { maxLength: 500 },
+  }),
+  f('aspect', 'Aspect / Process', {
+    order: 64,
+    group: 'Where',
+    help: 'Scope or clause — often a process rather than a place, “procurement”, “contractor management”.',
+    validation: { maxLength: 500 },
+  }),
+  // Labelled as the reference labels them. The KEYS keep their `planned` prefix:
+  // apps/web/src/server/audits.ts reads `plannedStartDate` to pick the programme
+  // year and orders the register by it, and firestore.indexes.json names it — none
+  // of which this module owns.
+  f('plannedStartDate', 'Start Date', {
     type: 'date',
     required: true,
     order: 70,
     group: 'When',
   }),
-  f('plannedEndDate', 'Planned end', { type: 'date', order: 80, group: 'When' }),
+  f('plannedEndDate', 'End Date', { type: 'date', order: 80, group: 'When' }),
   // Separate from the planned dates on purpose. An audit that slipped by a week
   // is an ordinary fact about an audit programme, and overwriting the plan with
   // what happened destroys the evidence that the programme is being followed —
@@ -183,19 +272,30 @@ const AUDIT_FIELDS: FieldDefinition[] = [
     group: 'When',
     help: 'When the fieldwork actually happened. Leave blank until it has.',
   }),
-  f('leadAuditor', 'Lead auditor', {
+  // ── Names, not user ids, and rendered as text rather than as a picker ────
+  //
+  // The reference stores the plain user NAME in every people field and offers a
+  // dropdown of approved org users plus an "➡️ Assign to Me" option. The STORED
+  // shape is replicated — a name — and the widget is not: a `user`-typed field
+  // renders a select whose values are uids, which would change what is stored, and
+  // there is no field type that offers org users BY NAME. Text keeps the stored
+  // value byte-compatible with the reference at the cost of the dropdown.
+  f('leadAuditor', 'Lead Auditor', {
     required: true,
     order: 100,
     group: 'People',
     validation: { maxLength: 200 },
   }),
-  f('auditTeam', 'Other auditors', {
+  // The reference's `team[]` — a checklist of org users, stored as an array of
+  // names. Held as one comma-separated string here for the same reason: a
+  // `multiselect` needs a fixed option list, and org users are not one.
+  f('team', 'Audit Team Members', {
     order: 110,
     group: 'People',
     help: 'Names, comma separated.',
     validation: { maxLength: 1000 },
   }),
-  f('auditee', 'Auditee (process owner)', {
+  f('auditee', 'Auditee', {
     required: true,
     order: 120,
     group: 'People',
@@ -243,7 +343,14 @@ const FINDING_FIELDS: FieldDefinition[] = [
   // reader almost nothing; "9.1.2 Evaluation of compliance" tells them what
   // failed. Plain, because counting nonconformities per clause is the module's
   // central metric.
-  f('clauseRef', 'Clause', {
+  // Labelled "Ref Clause" as the reference labels it, but kept a SELECT where the
+  // reference uses a free-text box with the placeholder "e.g. 9.1.2". Free text
+  // cannot be checked against the audit's declared scope, and clauseIsInScope,
+  // `unassessed_clause` and the per-clause nonconformity count all depend on the
+  // value being parseable. The reference's own checklist could not express what its
+  // form invited — see ISO_45001_CLAUSES' header — so this is one place the select
+  // is kept deliberately.
+  f('clauseRef', 'Ref Clause', {
     type: 'select',
     required: true,
     order: 10,
@@ -260,48 +367,53 @@ const FINDING_FIELDS: FieldDefinition[] = [
       'standard is one they cannot act on.',
     validation: { maxLength: 2000 },
   }),
-  f('findingType', 'Type of finding', {
+  // Options are the reference's four stored values, in the reference's order, with
+  // the reference's long labels rendered from FINDING_TYPE_LABELS.
+  f('findingType', 'Finding Type', {
     type: 'select',
     required: true,
     order: 30,
     group: 'The finding',
     options: FINDING_GRANULARITY.classifications,
     help:
-      'A conforming finding is still a finding — it is what evidences that the clause was ' +
-      'actually looked at.',
+      'Drives the response deadline: 30 days for an Observation or an OFI, 15 for a Minor NC, ' +
+      '7 for a Major NC.',
   }),
-  // Hidden for a conforming finding, and therefore not required for one: there is
-  // no severity to a clause that was met. validateAgainstSchema treats a hidden
-  // required field as not required, which is what makes this work.
+  // Not a reference field. Kept because severity is a different axis from type —
+  // the type says how far short of the requirement the organisation fell, the
+  // severity says how much harm the gap could cause — and Analytics charts harm
+  // across modules on one scale. No longer conditionally hidden: the reference has
+  // no `conformity` type, so there is no finding here without a severity.
   f('severity', 'Severity', {
     type: 'select',
     required: true,
     order: 40,
     group: 'The finding',
     options: [...FINDING_SEVERITIES],
-    visibleWhen: {
-      field: 'findingType',
-      in: ['opportunity_for_improvement', 'observation', 'minor_nc', 'major_nc'],
-    },
     help:
       'How much harm the gap could cause — a different question from how far short of the ' +
       'requirement it fell. An isolated lapse in fall protection is critical.',
   }),
   // Sealed. Names the person who did not follow the procedure, quotes interviews,
   // and asserts fault before anything is verified.
-  f('description', 'What was found', {
+  f('description', 'Detailed Description of Finding', {
     type: 'textarea',
     required: true,
     order: 50,
     group: 'The finding',
     sensitivity: 'encrypted:general',
+    help: 'Describe the specific observation or non-conformance.',
     validation: { maxLength: 4000 },
   }),
-  // Sealed for the same reason, and required for EVERY type — the reference
-  // enforced exactly this ("Objective evidence is mandatory for every finding,
-  // regardless of type"), and it is the rule that separates an audit from an
-  // opinion. It is also what an auditee disputes first.
-  f('evidence', 'Objective evidence', {
+  // Sealed, and required for EVERY type — the reference enforces exactly this, in
+  // its own words: "Objective evidence is mandatory — attach a file for every
+  // finding (Observation, OFI, Minor NC and Major NC)." It is the rule that
+  // separates an audit from an opinion, and it is what an auditee disputes first.
+  //
+  // A DESCRIPTION of the evidence, not the evidence itself. The reference attaches
+  // the PDF or image as a base64 data URL; see item 2 in this file's header for why
+  // that is not replicated and what it would take.
+  f('evidence', 'Objective Evidence', {
     type: 'textarea',
     required: true,
     order: 60,
@@ -309,7 +421,7 @@ const FINDING_FIELDS: FieldDefinition[] = [
     sensitivity: 'encrypted:general',
     help:
       'What you actually saw, read or measured — document numbers, dates, records checked. ' +
-      'Required for a conforming finding too: it is the proof the clause was examined.',
+      'Required for every finding type, an Observation included.',
     validation: { maxLength: 4000 },
   }),
 
@@ -324,28 +436,28 @@ const FINDING_FIELDS: FieldDefinition[] = [
     type: 'boolean',
     order: 70,
     group: 'Grading (nonconformities only)',
-    visibleWhen: { field: 'findingType', in: ['minor_nc', 'major_nc'] },
+    visibleWhen: { field: 'findingType', in: ['Minor NC', 'Major NC'] },
     help: 'As opposed to a process that exists and lapsed. Either one makes this a MAJOR.',
   }),
   f('repeatOfClosedFinding', 'Repeat of a finding already closed', {
     type: 'boolean',
     order: 80,
     group: 'Grading (nonconformities only)',
-    visibleWhen: { field: 'findingType', in: ['minor_nc', 'major_nc'] },
+    visibleWhen: { field: 'findingType', in: ['Minor NC', 'Major NC'] },
     help: 'The correction did not work, which is a system failure. Makes this a MAJOR.',
   }),
   f('immediateRiskOfSeriousHarm', 'Could cause death or serious injury before correction', {
     type: 'boolean',
     order: 90,
     group: 'Grading (nonconformities only)',
-    visibleWhen: { field: 'findingType', in: ['minor_nc', 'major_nc'] },
+    visibleWhen: { field: 'findingType', in: ['Minor NC', 'Major NC'] },
     help: 'Makes this a MAJOR.',
   }),
   f('legalBreach', 'Is itself a breach of a legal requirement', {
     type: 'boolean',
     order: 100,
     group: 'Grading (nonconformities only)',
-    visibleWhen: { field: 'findingType', in: ['minor_nc', 'major_nc'] },
+    visibleWhen: { field: 'findingType', in: ['Minor NC', 'Major NC'] },
     help: 'Makes this a MAJOR.',
   }),
   f('repeatOfFindingRef', 'Reference of the earlier finding', {
@@ -358,34 +470,81 @@ const FINDING_FIELDS: FieldDefinition[] = [
 
   // ── Response ──────────────────────────────────────────────────────────────
   //
-  // The auditee's half. Sealed, because a cause analysis explains why somebody
-  // did not do something and reads as a disciplinary note.
-  f('rootCause', 'Why did this happen?', {
+  // The auditee's half, in the reference's own numbered order and wording. Shown
+  // for EVERY finding type, not just a nonconformity: the reference opens its
+  // corrective-action modal for every finding and refuses to submit until all of
+  // them are answered. See requiresCorrectiveAction for why that is replicated and
+  // why I think forcing a CAPA for an OFI is a mistake.
+  //
+  // ── Required-ness ─────────────────────────────────────────────────────────
+  //
+  // The reference's modal refuses to save without rootCause, correction, capa,
+  // owner and targetDate. None of them is `required` HERE, because this one schema
+  // covers both halves of the record and an auditor RAISING a finding has no answer
+  // to give yet — marking them required would make it impossible to record a
+  // finding at all. The modal-level requirement is enforced where the reference
+  // enforces it, in the browser: see audit-findings-panel.tsx.
+  //
+  // Sealed, because a cause analysis explains why somebody did not do something,
+  // and what was done about it names them again. Both read as disciplinary notes.
+  f('rootCause', '1. Root Cause Analysis', {
     type: 'textarea',
     order: 120,
     group: 'Response',
     sensitivity: 'encrypted:general',
-    visibleWhen: { field: 'findingType', in: ['minor_nc', 'major_nc'] },
     help:
-      'ISO 45001 §10.2 requires the cause to be determined before the correction. A finding ' +
-      'closed without one documents that it happened but not why.',
+      'Why did this happen? ISO 45001 §10.2 requires the cause to be determined before the ' +
+      'correction. A finding closed without one documents that it happened but not why.',
     validation: { maxLength: 4000 },
   }),
-  // ── The Action Tracker boundary, in one field ─────────────────────────────
+  f('correction', '2. Immediate Correction', {
+    order: 122,
+    group: 'Response',
+    sensitivity: 'encrypted:general',
+    help: 'What was done immediately. Settles what was found; does not stop it recurring.',
+    validation: { maxLength: 500 },
+  }),
+  f('capa', '3. Corrective / Preventive Action (CAPA)', {
+    type: 'textarea',
+    order: 124,
+    group: 'Response',
+    sensitivity: 'encrypted:general',
+    help: 'The long-term action that prevents recurrence.',
+    validation: { maxLength: 4000 },
+  }),
+  // Plain, and both for the same reason: a CAPA register groups by owner and sorts
+  // by target date, and derives "overdue" by comparing that date to today.
+  // Ciphertext supports neither. A name, matching the reference, not a uid.
+  f('owner', '4. CAPA Owner', {
+    order: 126,
+    group: 'Response',
+    help: 'Who owns the corrective action.',
+    validation: { maxLength: 200 },
+  }),
+  f('targetDate', '5. Target Closure Date', {
+    type: 'date',
+    order: 128,
+    group: 'Response',
+  }),
+  // ── The Action Tracker boundary, and the duplication now beside it ────────
   //
-  // A reference and nothing more. No owner, no due date, no status — the Action
-  // Tracker owns all three, with one status vocabulary for the whole platform.
-  // The reference implementation nested `{ capa, owner, targetDate, status,
-  // capaStatus }` inside each finding and then had a central register
-  // reconstruct a state from two of them; action.ts's header records what that
-  // cost. Plain, because the tracker joins on it.
+  // A reference and nothing more: no owner, no due date, no status of its own —
+  // the Action Tracker owns those, with one status vocabulary for the whole
+  // platform. Kept, because the tracker joins on it and action.ts's header records
+  // what per-module CAPA arrays cost.
+  //
+  // It now sits next to `owner` and `targetDate`, which answer the same two
+  // questions on the finding itself. That IS the duplication this platform removed
+  // and it is back because the reference captures both there; the two can disagree
+  // and nothing reconciles them. Worth stating rather than hiding: if one has to
+  // go, it is `owner`/`targetDate`, and the tracker keeps the answer.
   f('actionRef', 'Corrective action reference', {
     order: 130,
     group: 'Response',
-    visibleWhen: { field: 'findingType', in: ['minor_nc', 'major_nc'] },
+    visibleWhen: { field: 'findingType', in: ['Minor NC', 'Major NC'] },
     help:
-      'The action on the Action Tracker that corrects this. Owner, due date and progress live ' +
-      'there, not here — one place for every action in the organisation.',
+      'The action on the Action Tracker that corrects this. Progress is tracked there — one ' +
+      'place for every action in the organisation.',
     validation: { maxLength: 200 },
   }),
 ]

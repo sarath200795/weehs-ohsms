@@ -90,8 +90,26 @@ import {
  */
 const AAD_COLLECTION = FINDING_MODULE_ID
 
-/** The fields the auditee fills in when answering. */
-const RESPONSE_KEYS = new Set(['rootCause', 'actionRef'])
+/**
+ * The fields the auditee fills in when answering, in the reference's own order.
+ *
+ * The reference's modal is six numbered questions; five of them are here.
+ * "6. Objective Evidence (Optional)" is a file upload and is not — see item 2 in
+ * the header of schemas/internal-audit.ts.
+ */
+const RESPONSE_KEYS = ['rootCause', 'correction', 'capa', 'owner', 'targetDate', 'actionRef']
+
+/**
+ * The ones the reference's modal refuses to save without.
+ *
+ * "Please fill all required fields, including CAPA Owner and Date." They are
+ * OPTIONAL in the full schema, because a finding is RAISED before it is answered
+ * and an auditor has no CAPA to give yet; by the time somebody is on this form the
+ * moment has changed. Same field, different moment. `actionRef` is absent from
+ * this set deliberately: the Action Tracker row is raised separately and a response
+ * must not be blocked on it existing yet.
+ */
+const REQUIRED_WHEN_ANSWERING = new Set(['rootCause', 'correction', 'capa', 'owner', 'targetDate'])
 
 export interface AuditFindingsPanelProps {
   readonly auditId: string
@@ -398,7 +416,14 @@ function FindingCard({
       <dl className="mt-3 space-y-3">
         <Sealed row={row} label="What was found" field="description" />
         <Sealed row={row} label="Objective evidence" field="evidence" />
-        {isNonconformity(type) && <Sealed row={row} label="Cause" field="rootCause" />}
+        {/* The response half is shown for every type, not only a nonconformity:
+            the reference opens its corrective-action modal for every finding and
+            will not accept a submission until all of them are answered. */}
+        <Sealed row={row} label="1. Root cause" field="rootCause" />
+        <Sealed row={row} label="2. Immediate correction" field="correction" />
+        <Sealed row={row} label="3. Corrective / preventive action" field="capa" />
+        <Plain label="4. CAPA owner" value={values['owner']} />
+        <Plain label="5. Target closure date" value={values['targetDate']} mono />
         {isNonconformity(type) && (
           <div>
             <dt className="text-xs font-semibold uppercase tracking-wide text-ink-500">
@@ -434,7 +459,10 @@ function FindingCard({
         </div>
       )}
 
-      {canWrite && isNonconformity(type) && (
+      {/* Answerable for every type. Verification stays where it was — the
+          reference verifies the whole audit record, and per-finding verification
+          is only demanded of a real nonconformity at closure. */}
+      {canWrite && (
         <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-clay-200 pt-4">
           {!responding && (
             <button type="button" onClick={() => setResponding(true)} className="btn-ghost">
@@ -476,6 +504,35 @@ function FindingCard({
         />
       )}
     </article>
+  )
+}
+
+/**
+ * One field that was never sealed, so there is no "withheld" case to distinguish.
+ *
+ * `owner` and `targetDate` are plain by design — a CAPA register groups by one and
+ * sorts by the other, and derives "overdue" by comparing the date to today, none of
+ * which ciphertext supports. Rendered by a separate component rather than by giving
+ * `Sealed` a flag, so that a plain field can never be routed through the
+ * withheld-vs-empty branch and read as protected when it is not.
+ */
+function Plain({
+  label,
+  value,
+  mono = false,
+}: {
+  readonly label: string
+  readonly value: unknown
+  readonly mono?: boolean
+}) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return (
+    <div>
+      <dt className="text-xs font-semibold uppercase tracking-wide text-ink-500">{label}</dt>
+      <dd className={`mt-0.5 text-sm ${mono ? 'font-mono text-xs' : ''} text-ink-800`}>
+        {text === '' ? <span className="text-ink-500">Not answered yet</span> : text}
+      </dd>
+    </div>
   )
 }
 
@@ -634,24 +691,27 @@ function RaiseFindingForm({
 /**
  * The auditee's half of a finding.
  *
- * ── Why this is SchemaForm over a two-field subset, not two hand-written inputs
+ * This is the reference's "Submit Corrective Action" modal: six numbered
+ * questions, of which five are captured here (the sixth is a file upload).
  *
- * Rendering a textarea and a text input by hand here would be four lines shorter
- * and would lose the "Encrypted" badge, the help text, the required marker and the
- * error wiring — and would be a second place that decides what a response
- * consists of. Deriving a sub-schema keeps one definition.
+ * ── Why this is SchemaForm over a subset, not hand-written inputs ────────────
  *
- * Two adjustments are made to the derived fields, both deliberate:
+ * Rendering five inputs by hand would be shorter and would lose the "Encrypted"
+ * badge, the help text, the required marker and the error wiring — and would be a
+ * second place that decides what a response consists of. Deriving a sub-schema
+ * keeps one definition.
  *
- *   `visibleWhen` is dropped. Both fields are shown only for a nonconformity in
- *   the full schema, and a condition pointing at a field that is not in this
- *   subset evaluates to HIDDEN (see isVisible) — the form would render empty.
- *   This form is only ever opened for a nonconformity, so the condition has
- *   already been satisfied by the fact of being here.
+ * Three adjustments are made to the derived fields, all deliberate:
  *
- *   `rootCause` becomes required. It is optional in the full schema because a
- *   finding is RAISED before it is answered; by the time somebody is answering,
- *   §10.2 requires the cause. Same field, different moment.
+ *   `visibleWhen` is dropped. `actionRef` is shown only for a nonconformity in the
+ *   full schema, and a condition pointing at a field that is not in this subset
+ *   evaluates to HIDDEN (see isVisible) — it would never render. The grade is
+ *   already fixed by the time anyone is answering.
+ *
+ *   REQUIRED_WHEN_ANSWERING become required, matching the reference's modal.
+ *
+ *   The fields are re-sorted into the reference's 1..5 order, because the numbering
+ *   lives in the labels and the org can reorder `schema.fields` underneath it.
  */
 function ResponseForm({
   auditId,
@@ -678,12 +738,16 @@ function ResponseForm({
     () => ({
       ...schema,
       fields: schema.fields
-        .filter((f) => RESPONSE_KEYS.has(f.key))
+        .filter((f) => RESPONSE_KEYS.includes(f.key))
         .map((f) => ({
           ...f,
           visibleWhen: undefined,
-          required: f.key === 'rootCause' ? true : f.required,
-        })),
+          required: REQUIRED_WHEN_ANSWERING.has(f.key) ? true : f.required,
+        }))
+        // The reference's numbered order. `schema.fields` is ordered by the org's
+        // own `order`, which an admin can rearrange; the modal's 1..5 numbering is
+        // in the LABELS, so a reordered schema would print them out of sequence.
+        .sort((a, b) => RESPONSE_KEYS.indexOf(a.key) - RESPONSE_KEYS.indexOf(b.key)),
     }),
     [schema],
   )

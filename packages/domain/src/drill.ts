@@ -16,9 +16,12 @@
 //      between records, not about any one of them. It is computed from stored
 //      dates and never stored — see the note on stored flags below.
 //
-//   2. OUTCOME. Whether a drill passed is derived from its measurements, not
-//      typed in. This is the single biggest departure from the reference and the
-//      reason is in the header of `drillOutcome`.
+//   2. OUTCOME, DERIVED. Whether the drill met its measured criteria, worked out
+//      from the record rather than read off it — see the header of `drillOutcome`.
+//      It sits BESIDE the authored grade the record now stores (`outcome`, the
+//      reference's Pass | Pass with actions | Fail), which is a separate axis: one
+//      is what the numbers say, the other is what the site filed. The note on
+//      DRILL_RECORDED_OUTCOMES says why both exist and where they can disagree.
 //
 //   3. CROSS-FIELD COHERENCE. An evacuation time on a lockdown drill, a conducted
 //      drill with no headcount, a record with neither a planned nor an actual date.
@@ -164,6 +167,64 @@ export const DRILL_TYPES_WITH_MUSTER: readonly DrillType[] = [
  */
 export const involvesMuster = (drillType: string): boolean =>
   isDrillType(drillType) && DRILL_TYPES_WITH_MUSTER.includes(drillType)
+
+// ── Scenario sub-types ───────────────────────────────────────────────────────
+//
+// Two of the nine scenarios have a second question the reference asked before it
+// would show a checklist at all: which kind of fire, and which kind of medical
+// emergency. They are the ONLY two places in the whole reference module where the
+// stored value differs from the displayed label (everything else — the scenarios,
+// the record types, the teams, the outcome — stores its own label verbatim), so the
+// ids are reproduced exactly as the reference wrote them, hyphens and all, and the
+// labels are carried separately.
+//
+// ── Why they matter beyond being a dropdown ──────────────────────────────────
+//
+// In the reference these selected WHICH six-step protocol checklist the recorder
+// showed, and changing one cleared every tick. That apparatus is not reproduced —
+// see the note at the foot of this section — but the answer itself is worth keeping
+// on its own: "a fire drill" and "a flammable-liquid fire drill" are different
+// rehearsals, and an estate that has only ever drilled bin fires has not shown it
+// can handle the tank farm.
+
+export const DRILL_FIRE_SOURCES = [
+  'electrical-panel',
+  'flammable-liquid',
+  'solid-material',
+  'vehicle-equipment',
+  'other',
+] as const
+export type DrillFireSource = (typeof DRILL_FIRE_SOURCES)[number]
+
+export const DRILL_FIRE_SOURCE_LABELS: Readonly<Record<DrillFireSource, string>> = {
+  'electrical-panel': 'Electrical Panel / Wiring',
+  'flammable-liquid': 'Flammable Liquid / Fuel',
+  'solid-material': 'Solid Material / Combustible Storage',
+  'vehicle-equipment': 'Vehicle / Equipment Fire',
+  other: 'Other / Unknown Source',
+}
+
+export const DRILL_MEDICAL_INCIDENT_TYPES = ['cardiac-arrest', 'fracture', 'heart-attack'] as const
+export type DrillMedicalIncidentType = (typeof DRILL_MEDICAL_INCIDENT_TYPES)[number]
+
+export const DRILL_MEDICAL_INCIDENT_LABELS: Readonly<
+  Record<DrillMedicalIncidentType, string>
+> = {
+  'cardiac-arrest': 'Cardiac Arrest',
+  fracture: 'Fracture / Suspected Fracture',
+  'heart-attack': 'Heart Attack',
+}
+
+/** The one scenario that asks for a fire source. */
+export const DRILL_TYPE_WITH_FIRE_SOURCE: DrillType = 'Fire Emergency'
+/** The one scenario that asks for a medical incident type. */
+export const DRILL_TYPE_WITH_MEDICAL_INCIDENT: DrillType = 'Medical Emergency'
+
+export const isDrillFireSource = (value: unknown): value is DrillFireSource =>
+  typeof value === 'string' && (DRILL_FIRE_SOURCES as readonly string[]).includes(value)
+
+export const isDrillMedicalIncidentType = (value: unknown): value is DrillMedicalIncidentType =>
+  typeof value === 'string' && (DRILL_MEDICAL_INCIDENT_TYPES as readonly string[]).includes(value)
 
 // ── Cadence: how often each type has to happen ───────────────────────────────
 
@@ -325,6 +386,37 @@ export interface MockDrill extends BaseDocument {
 
   readonly drillType: string
   readonly eventType: string
+
+  /**
+   * The scenario sub-types, from DRILL_FIRE_SOURCES and
+   * DRILL_MEDICAL_INCIDENT_TYPES.
+   *
+   * Empty string, not null, for a scenario that does not ask — matching every other
+   * text field on this record, so a rule and a query never have to handle both
+   * shapes of absence for one field.
+   *
+   * `medicalIncidentType` is PLAIN, and it is the one sensitivity call on this
+   * change worth stating. On a Mock Drill it names the scenario being rehearsed and
+   * is about nobody. On a Real Emergency record it names a real person's medical
+   * event at a known site on a known date, which is closer to clinical data. It is
+   * left readable because the reference left it readable — its crypto policy seals
+   * the debrief, the commander names and the action log, and deliberately not this —
+   * and because sealing it here would be a promise with nothing behind it: this
+   * module's write path posts plaintext (see the note on free-text fields above), so
+   * a field marked `encrypted:general` would be labelled as protected and stored in
+   * the clear. If clinical sensitivity is wanted, the write path has to seal first.
+   */
+  readonly fireSource: string
+  readonly medicalIncidentType: string
+
+  /**
+   * The grade the site filed, from DRILL_RECORDED_OUTCOMES, and the protocol score.
+   *
+   * Empty string / null for a drill nobody has graded yet — which is every drill in
+   * the `planned` stage, a state the reference had no concept of.
+   */
+  readonly outcome: string
+  readonly score: number | null
 
   /**
    * When it was scheduled for, and when it actually happened.
@@ -755,6 +847,82 @@ export function siteDrillCadence(
   return { siteId, byType, worst: worstCadenceState(byType.map((r) => r.cadence.state)) }
 }
 
+// ── The grade the site files ─────────────────────────────────────────────────
+//
+// The reference's DRILL_OUTCOMES, stored verbatim — spaces, capitals and all. It is
+// a required select on the recorder defaulting to 'Pass', and the stored value IS
+// the label: `<option key={o}>{o}</option>`, no key/label pair anywhere.
+//
+// ── Why the literals are not normalised ──────────────────────────────────────
+//
+// 'Submitted for Verification' shapes — display text used as a stored enum — are
+// fragile in exactly three places: a Firestore rule that re-spells them, a composite
+// index that names the field, and a rollup keyed on the string. All three are
+// reproduced here rather than worked around, because the decision to replicate the
+// reference's stored vocabulary was taken deliberately and a normalised
+// `pass_with_actions` on our side would mean an org's existing records read as an
+// unknown grade. The cost is paid once, in rules/51-drills.rules, which re-spells
+// these three strings and must be edited in the same commit as this array — a rule
+// testing a value no record carries denies rather than errors, and a silent deny on
+// a drill write presents as "the save button does nothing".
+//
+// ── Two answers to "did it pass", on purpose ─────────────────────────────────
+//
+// This is the authored grade. `drillOutcome` below is the DERIVED one, and they can
+// disagree: the reference happily saved a 20%-scored drill filed as 'Pass', which is
+// the criticism `drillOutcome` was written to answer. Both are kept, and neither is
+// allowed to overwrite the other — validateDrill does NOT refuse a record whose
+// filed grade contradicts its measurements.
+//
+// I think leaving that contradiction unchecked is a mistake, and I am replicating it
+// rather than fixing it because the decision to replicate was explicit. If it is ever
+// revisited, the fix is a WARNING on the form ("you have filed this as a pass and the
+// measurements say otherwise"), not a refusal: the site may have a good reason, and
+// a hard block would only teach people to enter a number that agrees.
+export const DRILL_RECORDED_OUTCOMES = ['Pass', 'Pass with actions', 'Fail'] as const
+export type DrillRecordedOutcome = (typeof DRILL_RECORDED_OUTCOMES)[number]
+
+export const isDrillRecordedOutcome = (value: unknown): value is DrillRecordedOutcome =>
+  typeof value === 'string' && (DRILL_RECORDED_OUTCOMES as readonly string[]).includes(value)
+
+/**
+ * The tally key for a record with no filed grade.
+ *
+ * The reference's analytics used the literal 'Unrecorded' for an empty outcome, and
+ * it is reproduced because a bucket that silently vanishes is worse than one that
+ * says nothing was entered: a programme where half the drills were never graded
+ * should not read as a programme that was all passes.
+ *
+ * It cannot collide with a real value — the three are code, not configuration.
+ */
+export const DRILL_OUTCOME_UNRECORDED = 'Unrecorded'
+
+// ── The protocol score ───────────────────────────────────────────────────────
+//
+// The reference's `score`: ticked checklist steps over total, rounded, 0–100. It is
+// left unencrypted there for the same reason it is plain here — it is what the KPI
+// roll-ups group by, and a sealed value is opaque to the datastore.
+//
+// ── It is CAPTURED here and was DERIVED there, and that is a real loss ───────
+//
+// The reference computed it from `checklistStatus`, a map keyed by array index into
+// a `checklist` snapshot stored on the record. Neither is expressible in this
+// platform's schema engine: FIELD_TYPES has no array-of-objects and no index-keyed
+// map, and schema.ts is not this module's file to change. So the number is captured
+// and the evidence behind it is not.
+//
+// That is worth naming plainly rather than burying: a typed-in score is an opinion,
+// which is the exact criticism `drillOutcome` levels at the reference's typed-in
+// outcome. It is here because the score is a published KPI on the reference's
+// dashboards and dropping it loses a trend that cannot be re-derived from anything
+// else we keep. The honest fix is a `checklist` field type in the schema engine,
+// after which this becomes derived again.
+export const DRILL_SCORE_MIN = 0
+export const DRILL_SCORE_MAX = 100
+/** The reference's badge thresholds: 100 green, 70 amber, below that red. */
+export const DRILL_SCORE_GOOD = 100
+export const DRILL_SCORE_FAIR = 70
+
 // ── Outcome: did the drill pass? ─────────────────────────────────────────────
 
 export const DRILL_OUTCOMES = ['pass', 'fail', 'not_assessed'] as const
@@ -1028,6 +1196,15 @@ export interface DrillSummary {
   readonly conductedDate: CalendarDate | null
   readonly schedule: DrillSchedule
   readonly outcome: DrillOutcomeReport
+  /**
+   * The two the site authored, carried alongside the derived report.
+   *
+   * `recordedOutcome` rather than `outcome` because `outcome` on this shape is
+   * already the derived report, and a summary with two fields called outcome — one a
+   * string and one an object — is a call site waiting to read the wrong one.
+   */
+  readonly recordedOutcome: string
+  readonly score: number | null
   readonly evacuationSeconds: number | null
   readonly targetSeconds: number | null
   readonly headcountVariance: number | null
@@ -1052,6 +1229,17 @@ export function summariseDrill(drill: MockDrill, today: CalendarDate): DrillSumm
     conductedDate: drill.conductedDate,
     schedule: drillScheduleState(drill, today),
     outcome: drillOutcome(drill),
+    // ── Narrowed rather than trusted, and only these two ────────────────────
+    //
+    // Every other field on this shape has existed since the module shipped, so a
+    // stored record is guaranteed to carry it. These two were added afterwards, and
+    // the analytics path reaches this function through a cast (`as unknown as
+    // MockDrill`) over rows read straight out of the datastore. A drill written
+    // before the field existed therefore arrives with `outcome` undefined, and the
+    // programme rollup would call `.trim()` on it and take the whole dashboard down.
+    // Reading them as "not filed" is both true and survivable.
+    recordedOutcome: typeof drill.outcome === 'string' ? drill.outcome : '',
+    score: typeof drill.score === 'number' && Number.isFinite(drill.score) ? drill.score : null,
     evacuationSeconds: drill.evacuationSeconds,
     targetSeconds: targetSecondsFor(drill),
     headcountVariance: headcountVariance(drill),
@@ -1090,6 +1278,27 @@ export interface DrillProgrammeStats {
   readonly bySchedule: Readonly<Record<DrillScheduleState, number>>
   readonly byOutcome: Readonly<Record<DrillOutcome, number>>
   /**
+   * The grades the sites FILED, tallied on the literal stored strings.
+   *
+   * Deliberately a `Record<string, number>` rather than a Record keyed by
+   * DrillRecordedOutcome: an org may widen the `outcome` select in Organization
+   * Settings, and a rollup that dropped a value it did not recognise would silently
+   * under-count the programme. Records with no grade land under
+   * DRILL_OUTCOME_UNRECORDED, which is what the reference did.
+   *
+   * Separate from `byOutcome` above, which tallies the DERIVED result. A programme
+   * where these two disagree is telling you something, which is why both are here.
+   */
+  readonly byRecordedOutcome: Readonly<Record<string, number>>
+  /**
+   * Mean protocol score across CONDUCTED drills that recorded one, 0–100.
+   *
+   * Null when none did, and gated on the drill having happened for the same reason
+   * as the evacuation mean below: a score typed against a drill nobody ran is not a
+   * measurement of anything.
+   */
+  readonly meanScore: number | null
+  /**
    * Mean evacuation time across CONDUCTED drills that recorded one, in seconds.
    *
    * Null when none did — a mean of no measurements is not zero, and reporting "0s"
@@ -1114,13 +1323,24 @@ export function summariseDrillProgramme(
     conducted: 0,
   }
   const byOutcome: Record<DrillOutcome, number> = { pass: 0, fail: 0, not_assessed: 0 }
+  // Seeded with the three shipped grades so a programme that has never filed a
+  // 'Fail' reports zero rather than omitting the key — a missing bucket reads as
+  // "not measured" on a chart, which is the opposite of what it means here.
+  const byRecordedOutcome: Record<string, number> = {}
+  for (const grade of DRILL_RECORDED_OUTCOMES) byRecordedOutcome[grade] = 0
 
   let timed = 0
   let totalSeconds = 0
+  let scored = 0
+  let totalScore = 0
 
   for (const row of rows) {
     bySchedule[row.schedule.state] += 1
     byOutcome[row.outcome.outcome] += 1
+
+    const grade = row.recordedOutcome.trim() === '' ? DRILL_OUTCOME_UNRECORDED : row.recordedOutcome
+    byRecordedOutcome[grade] = (byRecordedOutcome[grade] ?? 0) + 1
+
     if (
       row.schedule.state === 'conducted' &&
       typeof row.evacuationSeconds === 'number' &&
@@ -1128,6 +1348,14 @@ export function summariseDrillProgramme(
     ) {
       timed += 1
       totalSeconds += row.evacuationSeconds
+    }
+    if (
+      row.schedule.state === 'conducted' &&
+      typeof row.score === 'number' &&
+      Number.isFinite(row.score)
+    ) {
+      scored += 1
+      totalScore += row.score
     }
   }
 
@@ -1137,6 +1365,8 @@ export function summariseDrillProgramme(
     realEmergencies: rows.filter((r) => r.eventType === 'Real Emergency').length,
     bySchedule,
     byOutcome,
+    byRecordedOutcome,
+    meanScore: scored === 0 ? null : Math.round(totalScore / scored),
     meanEvacuationSeconds: timed === 0 ? null : Math.round(totalSeconds / timed),
   }
 }
@@ -1180,6 +1410,38 @@ const COUNT_FIELDS: ReadonlyArray<{ readonly key: keyof MockDrillInput; readonly
   { key: 'evacuationSeconds', label: 'Evacuation time' },
   { key: 'targetEvacuationSeconds', label: 'Target evacuation time' },
   { key: 'responseSeconds', label: 'Response team on scene' },
+  // The schema pins the 0–100 range; this is here for the same reason as the
+  // headcounts — a number input produces 87.5 happily, and a fractional percentage
+  // of a six-step checklist is a typo, not a measurement.
+  { key: 'score', label: 'Protocol score' },
+]
+
+/**
+ * Scenario sub-types, and the one scenario each belongs to.
+ *
+ * Same shape and same reasoning as MUSTER_ONLY_FIELDS: the schema HIDES each of
+ * these for the other eight scenarios, so a form can never produce one — but an API
+ * client or an import can, and a Chemical Spill drill carrying a fire source is a
+ * record whose scenario and content disagree.
+ */
+const SUBTYPE_FIELDS: ReadonlyArray<{
+  readonly key: 'fireSource' | 'medicalIncidentType'
+  readonly label: string
+  readonly scenario: DrillType
+  readonly options: readonly string[]
+}> = [
+  {
+    key: 'fireSource',
+    label: 'Source of fire',
+    scenario: DRILL_TYPE_WITH_FIRE_SOURCE,
+    options: DRILL_FIRE_SOURCES,
+  },
+  {
+    key: 'medicalIncidentType',
+    label: 'Medical incident type',
+    scenario: DRILL_TYPE_WITH_MEDICAL_INCIDENT,
+    options: DRILL_MEDICAL_INCIDENT_TYPES,
+  },
 ]
 
 /**
@@ -1246,6 +1508,19 @@ export function validateDrill(
     errors.push({
       field: 'status',
       message: `Stage must be one of: ${DRILL_STAGES.join(', ')}`,
+    })
+  }
+
+  // ── The filed grade ────────────────────────────────────────────────────────
+  //
+  // The three literals, checked case-sensitively. 'pass' is not 'Pass' here and
+  // must not be quietly accepted: rules/51-drills.rules re-spells these strings and
+  // would refuse the write afterwards, so accepting a near-miss at this layer would
+  // turn a clear message into an unexplained failure one layer down.
+  if (!blank(input.outcome) && !isDrillRecordedOutcome(input.outcome)) {
+    errors.push({
+      field: 'outcome',
+      message: `Outcome must be one of: ${DRILL_RECORDED_OUTCOMES.join(', ')}`,
     })
   }
 
@@ -1323,6 +1598,22 @@ export function validateDrill(
     }
   }
 
+  // ── Sub-types belong to exactly one scenario each ──────────────────────────
+  for (const { key, label, scenario, options } of SUBTYPE_FIELDS) {
+    const value = input[key]
+    if (blank(value)) continue
+    if (input.drillType !== scenario) {
+      errors.push({
+        field: key,
+        message: `${label} applies to a ${scenario} drill only, not to a ${input.drillType} one.`,
+      })
+      continue
+    }
+    if (!options.includes(String(value))) {
+      errors.push({ field: key, message: `${label} must be one of: ${options.join(', ')}` })
+    }
+  }
+
   // ── What a CONDUCTED drill must carry ──────────────────────────────────────
   //
   // These are required by the lifecycle rather than by the field, which is why they
@@ -1349,6 +1640,50 @@ export function validateDrill(
         message:
           'Record how long it took, in seconds, from the alarm to the last person being ' +
           'accounted for. It is the measurement the drill exists to produce.',
+      })
+    }
+
+    // ── The one place the reference's requiredness could not be copied ───────
+    //
+    // The reference's `outcome` select is required outright, because its recorder
+    // is opened AFTER the drill has been run and every record is created complete
+    // in one submission. It has no planned stage at all.
+    //
+    // We do have one, and a grade required at plan time would be a drill graded
+    // before it happened — with 'Pass' the pre-filled default, which is the failure
+    // direction that matters. So requiredness moves from the field to the
+    // lifecycle, the same move the headcounts above already make, and it bites at
+    // exactly the moment the reference's own form would first have been shown.
+    if (blank(input.outcome)) {
+      errors.push({
+        field: 'outcome',
+        message:
+          'File the outcome once the drill has been conducted: ' +
+          `${DRILL_RECORDED_OUTCOMES.join(', ')}. It is the grade the site stands behind, and it ` +
+          'is recorded beside the pass or fail worked out from the measurements rather than ' +
+          'instead of it.',
+      })
+    }
+  } else {
+    // ── And refused before then, in both fields ─────────────────────────────
+    //
+    // The mirror of the rule above, and the half that actually protects something.
+    // The reference could not produce this record — it had no planned stage — so
+    // there is no behaviour here to replicate and the module's own rule applies:
+    // reporting a result for a drill nobody has run is the one direction this must
+    // not fail in. A record sitting at `planned` carrying 'Pass' and 100% is exactly
+    // that, and it would count towards the filed-grade rollup and the mean score.
+    for (const { key, label } of [
+      { key: 'outcome' as const, label: 'An outcome' },
+      { key: 'score' as const, label: 'A protocol score' },
+    ]) {
+      if (blank(input[key])) continue
+      errors.push({
+        field: key,
+        message:
+          `${label} cannot be recorded before the drill has happened. Add the date it was ` +
+          `conducted first — a grade against a drill nobody has run counts towards the site’s ` +
+          `record while proving nothing.`,
       })
     }
   }

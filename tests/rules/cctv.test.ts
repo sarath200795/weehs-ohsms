@@ -69,11 +69,26 @@ const camera = (site: Site, uid: string, over: Record<string, unknown> = {}) => 
   updatedAt: NOW,
   updatedBy: uid,
   deletedAt: null,
-  label: 'Loading bay east',
-  coverage: 'Dock doors 1–3 and the pedestrian walkway',
-  recording: true,
+  // The stored shape, as packages/domain/src/cctv.ts defines it. None of these
+  // fields is read by a rule — the fragment only judges placement, authorship and
+  // the immutables — but a fixture carrying a vocabulary the module does not have
+  // is a fixture that reads as documentation and lies. It previously said
+  // `status: 'active'` and `recording: true`, neither of which is a value this
+  // module stores.
+  name: 'CAM-001',
+  siteName: 'Bengaluru Plant',
+  cameraType: 'Fixed Dome',
+  location: 'Dock doors 1–3 and the pedestrian walkway',
+  dvrId: 'NVR-01',
   retentionDays: 30,
-  status: 'active',
+  checkIntervalDays: 30,
+  // One of exactly three: online | offline | unknown.
+  status: 'online',
+  statusAt: NOW,
+  recording: 'recording',
+  defects: [],
+  defectReportedOn: '',
+  checks: [],
   ...over,
 })
 
@@ -194,7 +209,7 @@ describe('editing a camera cannot move it out of reach', () => {
     await seed(cameraPath('cam1'), camera(SITE_A, 'u9'))
     await assertSucceeds(
       updateDoc(doc(db(asSiteAdmin(SITE_A.siteId)), cameraPath('cam1')), {
-        coverage: 'Dock doors 1–4',
+        location: 'Dock doors 1–4',
         updatedBy: 'u1',
       }),
     )
@@ -204,7 +219,7 @@ describe('editing a camera cannot move it out of reach', () => {
     await seed(cameraPath('cam2'), camera(SITE_B, 'u9'))
     await assertFails(
       updateDoc(doc(db(asSiteAdmin(SITE_A.siteId)), cameraPath('cam2')), {
-        coverage: 'anything',
+        location: 'anything',
         updatedBy: 'u1',
       }),
     )
@@ -248,7 +263,7 @@ describe('editing a camera cannot move it out of reach', () => {
   // the two `canWriteRecord` calls — no `isAuthoredByCaller`, and no
   // `hasBaseFields`. So a site admin can edit a camera and stamp a colleague's uid
   // on the edit, which is the audit trail saying somebody else moved the camera or
-  // turned recording off.
+  // recorded that it stopped writing to disk.
   //
   // The CREATE path does check it (see the create tests above), which is what makes
   // this an omission rather than a stance. Pinned in the direction the rules
@@ -259,7 +274,7 @@ describe('editing a camera cannot move it out of reach', () => {
     await seed(cameraPath('cam1'), camera(SITE_A, 'u9'))
     await assertSucceeds(
       updateDoc(doc(db(asSiteAdmin(SITE_A.siteId)), cameraPath('cam1')), {
-        recording: false,
+        recording: 'not_recording',
         updatedBy: 'u2',
       }),
     )

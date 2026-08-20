@@ -17,9 +17,18 @@
 // anywhere in the drills module.
 //
 // Not here: the relationships BETWEEN fields, which a field definition has no
-// vocabulary for. "A conducted drill must carry both headcounts", "an evacuation
-// time cannot be recorded for a lockdown drill", "a conducted date cannot be in the
-// future" all live in validateDrill (../drill.ts). Both run on every write.
+// vocabulary for. "A conducted drill must carry both headcounts and a filed grade",
+// "an evacuation time cannot be recorded for a lockdown drill", "a fire source
+// cannot be recorded for a spill drill", "a conducted date cannot be in the future"
+// all live in validateDrill (../drill.ts). Both run on every write.
+//
+// Also not here, and this is a gap rather than a decision: four things the reference
+// captured that no FieldType in this engine can express. Its `actionLog[]` and
+// `capa[]` are arrays of objects; its `checklistStatus` is a map keyed by array
+// index into a `checklist` snapshot; its `time` is a time-of-day. FIELD_TYPES has
+// text/textarea/number/boolean/date/select/multiselect/site/user/file and nothing
+// that holds any of those shapes. The `score` field below is what survives of the
+// checklist — the number, without the evidence behind it.
 //
 // The option lists and the stage vocabulary are imported from ../drill rather than
 // spelled again, so the schema and the module logic cannot disagree about what a
@@ -34,15 +43,28 @@
 // reference sealed its debrief and commander fields because it captured commander
 // names as free text; this schema captures the commander as a `user` field holding a
 // uid, so there is no free-text name on a drill record to protect. Everything
-// numeric — both timings, both headcounts — must stay plain because an encrypted
-// value is opaque to the datastore and could never appear on a trend line, which is
-// the entire reason the evacuation time is captured.
+// numeric — both timings, both headcounts, the score — must stay plain because an
+// encrypted value is opaque to the datastore and could never appear on a trend line,
+// which is the entire reason the evacuation time is captured. `outcome` stays plain
+// for the same reason: it is what the programme rollup groups by.
+//
+// `medicalIncidentType` is the one that deserved an argument and got one — see the
+// note on the MockDrill interface. It is plain here because the reference left it
+// plain, and because this module's write path posts plaintext, so marking it sealed
+// would label it protected without protecting it.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
   DRILL_EVENT_TYPES,
+  DRILL_FIRE_SOURCES,
+  DRILL_MEDICAL_INCIDENT_TYPES,
   DRILL_MODULE_ID,
+  DRILL_RECORDED_OUTCOMES,
+  DRILL_SCORE_MAX,
+  DRILL_SCORE_MIN,
   DRILL_STAGES,
+  DRILL_TYPE_WITH_FIRE_SOURCE,
+  DRILL_TYPE_WITH_MEDICAL_INCIDENT,
   DRILL_TYPES,
   DRILL_TYPES_WITH_MUSTER,
   EMERGENCY_TEAMS,
@@ -98,6 +120,44 @@ export const DRILL_FIELDS: FieldDefinition[] = [
     help:
       'Chosen first, because it decides what gets measured. A lockdown scenario is not timed to ' +
       'an assembly point — moving people outside is the wrong response to an armed intruder.',
+  }),
+  // ── The two scenario sub-types ─────────────────────────────────────────────
+  //
+  // `visibleWhen` + `required: true` is the engine's idiom for a conditionally
+  // required field — the same one WHEN_MUSTERING uses below — and it reproduces the
+  // reference's behaviour exactly: the select is shown only for its scenario, and its
+  // submit-time check ('Select the source of fire') fires only then, because
+  // validateAgainstSchema skips requiredness for a field that is currently hidden.
+  //
+  // The OPTIONS are stored as the reference's ids, not its labels. These two fields
+  // are the only place in the module where those differ, and the ids are what an
+  // imported reference record carries. The consequence is visible: this engine has no
+  // key/label pair for an option, so the form renders `electrical-panel` as
+  // "Electrical panel" rather than the reference's "Electrical Panel / Wiring".
+  // Storing the label instead would read better and would silently break any record
+  // that arrived from the reference, so the id wins.
+  f('fireSource', 'Source of fire', {
+    type: 'select',
+    required: true,
+    order: 12,
+    group: 'The drill',
+    visibleWhen: { field: 'drillType', in: [DRILL_TYPE_WITH_FIRE_SOURCE] },
+    options: [...DRILL_FIRE_SOURCES],
+    help:
+      'What was burning. A site that has only ever rehearsed a bin fire has not shown it can ' +
+      'handle a fuel store — the response, the extinguishing agent and the exclusion zone all ' +
+      'differ by source.',
+  }),
+  f('medicalIncidentType', 'Medical incident type', {
+    type: 'select',
+    required: true,
+    order: 14,
+    group: 'The drill',
+    visibleWhen: { field: 'drillType', in: [DRILL_TYPE_WITH_MEDICAL_INCIDENT] },
+    options: [...DRILL_MEDICAL_INCIDENT_TYPES],
+    help:
+      'Which emergency was rehearsed. Cardiac arrest is timed to the AED arriving; a suspected ' +
+      'fracture is judged on not moving the casualty. They are not the same drill.',
   }),
   f('eventType', 'Record type', {
     type: 'select',
@@ -216,6 +276,36 @@ export const DRILL_FIELDS: FieldDefinition[] = [
     help:
       'Tick only if somebody confirmed it on the day. An assembly point blocked by a delivery ' +
       'lorry or downwind of the fire is a failed drill however fast the building emptied.',
+  }),
+
+  // ── The grade the site files ───────────────────────────────────────────────
+  //
+  // `required: false` here and required-once-conducted in validateDrill, which is the
+  // one place the reference's requiredness could not be copied verbatim. The reference
+  // marks it required and pre-fills 'Pass', which is safe there because its recorder
+  // only ever opens after the drill has been run. This module has a `planned` stage,
+  // and a grade demanded at plan time would be a drill graded before it happened —
+  // with 'Pass' as the value somebody clicks past. The reason is written out in full
+  // at the check itself.
+  f('outcome', 'Outcome', {
+    type: 'select',
+    order: 142,
+    group: 'What was measured',
+    options: [...DRILL_RECORDED_OUTCOMES],
+    help:
+      'The grade the site stands behind, filed once the drill has happened. It sits beside the ' +
+      'pass or fail worked out from the measurements rather than replacing it — where the two ' +
+      'disagree, that disagreement is itself worth reading.',
+  }),
+  f('score', 'Protocol score', {
+    type: 'number',
+    order: 144,
+    group: 'What was measured',
+    validation: { min: DRILL_SCORE_MIN, max: DRILL_SCORE_MAX },
+    help:
+      'How much of the scenario’s protocol was actually carried out, as a percentage. The ' +
+      'reference computed this from a ticked step-by-step checklist; this platform’s schema ' +
+      'engine has no checklist field type, so it is entered rather than derived.',
   }),
 
   // ── Debrief ────────────────────────────────────────────────────────────────

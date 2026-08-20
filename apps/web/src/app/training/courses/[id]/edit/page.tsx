@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import {
   canUpdateTrainingCourse,
-  courseTerms,
+  validityPeriodOf,
   type ModuleSchema,
   type TrainingCourse,
 } from '@weehs/domain'
@@ -27,21 +27,21 @@ export const metadata = { title: 'Edit course · WEEHS' }
 // lets somebody see they are about to change a rule rather than fix a record — and
 // the save banner says the same thing again afterwards.
 //
-// ── Why the code is not editable and is not hidden either ────────────────────
+// ── There is no course code, and no lifecycle stage ──────────────────────────
 //
-// The code IS the document id, so changing it would orphan every certification that
-// resolves its title through it. `updateCourse` drops a submitted code for that
-// reason. It stays visible in the heading because it is how anyone identifies the
-// entry they are editing.
+// The reference identifies a course by its generated document id and its name. The
+// user-typed, permanent `code` the previous implementation required — and the
+// draft/active/retired stage nothing ever advanced — are both gone with the
+// replication. Deleting a course is a soft delete from the catalogue page.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default async function EditCoursePage({
   params,
 }: {
-  params: Promise<{ code: string }>
+  params: Promise<{ id: string }>
 }) {
-  const { code: rawCode } = await params
-  const code = decodeURIComponent(rawCode)
+  const { id: rawId } = await params
+  const id = decodeURIComponent(rawId)
 
   const principal = await getPrincipal()
   if (!principal) return <Denied>Not signed in.</Denied>
@@ -63,7 +63,7 @@ export default async function EditCoursePage({
 
   let course: TrainingCourse
   try {
-    course = await getCourse(principal, code)
+    course = await getCourse(principal, id)
   } catch (error) {
     if (error instanceof TrainingNotFound) notFound()
     throw error
@@ -82,8 +82,9 @@ export default async function EditCoursePage({
   }
 
   // Read through the domain's own normaliser rather than off the document, so the
-  // figures quoted here are the ones `expiryFrom` will actually use.
-  const terms = courseTerms(course)
+  // figure quoted here is the one `computeExpiry` will actually use — including the
+  // replicated rule that 0 months means "never expires".
+  const validityMonths = validityPeriodOf(course.validityMonths)
 
   return (
     <main className="mx-auto max-w-2xl px-6 py-10">
@@ -101,10 +102,10 @@ export default async function EditCoursePage({
         <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-emerald-50 text-emerald-600">
           <BookMarked size={20} strokeWidth={1.75} />
         </span>
-        Edit {course.title || course.code}
+        Edit {course.name}
       </h1>
       <p className="mt-2 text-sm text-ink-600">
-        <span className="font-mono">{course.code}</span> · {course.status.replace(/_/g, ' ')}
+        {course.category}
         {course.mandatory ? ' · mandatory' : ''}
       </p>
 
@@ -121,13 +122,13 @@ export default async function EditCoursePage({
         />
         <span>
           As it stands, a certificate issued from this course{' '}
-          {terms.validityMonths === null ? (
+          {validityMonths === null ? (
             <strong>never expires</strong>
           ) : (
             <>
               is valid for{' '}
               <strong>
-                {terms.validityMonths} {terms.validityMonths === 1 ? 'month' : 'months'}
+                {validityMonths} {validityMonths === 1 ? 'month' : 'months'}
               </strong>
             </>
           )}
@@ -138,17 +139,16 @@ export default async function EditCoursePage({
       </p>
 
       <TrainingCourseForm
-        action={updateCourseAction.bind(null, code)}
+        action={updateCourseAction.bind(null, id)}
         schema={schema}
         initialValues={initialValuesFor(course, schema)}
         mode="edit"
       />
 
       <p className="mt-6 text-xs text-ink-500">
-        The course code is the catalogue&rsquo;s permanent key — every certification resolves its
-        title through it — so a submitted change to it is ignored rather than applied. Retiring a
-        course, which leaves its certifications intact but stops it being required of anybody, is
-        done by moving it to the retired stage.
+        Changing the delivery from a classroom course to a module one hides it from the Sessions
+        page: only a classroom course can be scheduled or requested. Any sittings already scheduled
+        stay, and so do the certifications recorded against them.
       </p>
     </main>
   )
@@ -162,9 +162,9 @@ export default async function EditCoursePage({
  * SchemaForm reads a missing value as "not answered", where a null renders as the
  * literal string "null" in a text input.
  *
- * An empty ARRAY survives on purpose: `requiredForJobs: []` on a course required of
- * nobody is an answer, and dropping it would leave the multiselect unable to tell it
- * from a course nobody has scoped yet.
+ * An empty ARRAY survives on purpose: `content: []` on a course with no material is
+ * an answer, and dropping it would leave the editor unable to tell it from a course
+ * nobody has attached anything to yet.
  */
 function initialValuesFor(course: TrainingCourse, schema: ModuleSchema): Record<string, unknown> {
   const stored = course as unknown as Record<string, unknown>

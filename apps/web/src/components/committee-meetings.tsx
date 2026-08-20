@@ -10,14 +10,21 @@ import { QuorumDetail } from '@/components/committee-badges'
 import { NotUnlocked, isUnlocked, openForRead, sealForWrite, subscribeToLock } from '@/lib/key-store'
 import { committeeValuesFromForm } from '@/app/committees/form-state'
 import {
+  DEFAULT_MEETING_TYPE,
   MEETINGS_SUBCOLLECTION,
   MEETING_KIND_LABELS,
   MEETING_STATUS_LABELS,
   activeMembers,
+  externalAttendee,
+  isExternalAttendee,
+  meetingCadenceRequirement,
   meetingQuorum,
+  pendingMeetingSubject,
+  pendingMeetingTypes,
   type AttendanceEntry,
   type Committee,
   type Meeting,
+  type MeetingType,
 } from '@weehs/domain'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -96,11 +103,45 @@ export function CommitteeMeetings({
   canEdit,
 }: CommitteeMeetingsProps) {
   const [unlocked, setUnlocked] = useState(false)
-  const [mode, setMode] = useState<{ kind: 'closed' } | { kind: 'new' } | { kind: 'amend'; id: string }>(
-    { kind: 'closed' },
-  )
+  const [mode, setMode] = useState<
+    | { kind: 'closed' }
+    | { kind: 'new'; prefill?: Record<string, unknown> }
+    | { kind: 'amend'; id: string }
+  >({ kind: 'closed' })
   const [opened, setOpened] = useState<Readonly<Record<string, Opened>>>({})
   const [notice, setNotice] = useState<string | null>(null)
+
+  // The month the compliance calendar reports on: the current one at the committee's
+  // own site, not the server's. `today` is already resolved from the site's timezone —
+  // a UTC server and an Asia/Kolkata site disagree about the date for five and a half
+  // hours a day, which at a month boundary is a whole missed requirement.
+  const [year, month] = useMemo(() => {
+    const parts = today.split('-')
+    return [Number(parts[0]), Number(parts[1]) - 1] as const
+  }, [today])
+
+  const pending = useMemo(
+    () => (Number.isInteger(year) && Number.isInteger(month) ? pendingMeetingTypes(meetings, month, year) : []),
+    [meetings, month, year],
+  )
+
+  /**
+   * Open a blank form pre-filled for a pending statutory requirement.
+   *
+   * The subject is composed exactly as the reference composes it — `Category _ Month _
+   * Year` — because that string is what gets stored and printed, and a migrated record
+   * and a newly logged one reading differently would look like two systems.
+   */
+  const logPending = (type: MeetingType) =>
+    setMode({
+      kind: 'new',
+      prefill: {
+        type,
+        subject: pendingMeetingSubject(type, month, year),
+        heldOn: today,
+        kind: 'regular',
+      },
+    })
 
   // Read the lock state after mount rather than during render: on the server it is always
   // locked, and rendering that as the initial client state would flash the prompt at
@@ -176,9 +217,56 @@ export function CommitteeMeetings({
             committee={committee}
             today={today}
             meeting={amending}
-            initialValues={amending ? opened[amending.id]?.values : undefined}
+            initialValues={
+              amending
+                ? opened[amending.id]?.values
+                : mode.kind === 'new'
+                  ? mode.prefill
+                  : undefined
+            }
             onDone={() => setMode({ kind: 'closed' })}
           />
+        </div>
+      )}
+
+      {/* ── The statutory calendar ────────────────────────────────────────────
+          A different question from the cadence badge above it. That one asks whether
+          this committee is meeting as often as it undertook to; this asks which
+          statutory reviews the year still owes — and a committee can be perfectly
+          punctual and still never have reviewed its policy. */}
+      {mode.kind === 'closed' && (
+        <div className="mt-4">
+          <p className="label">Statutory calendar</p>
+          {pending.length === 0 ? (
+            <p className="clay-inset mt-1 p-3 text-xs text-ink-600">
+              Every mandated meeting for this period has been logged.
+            </p>
+          ) : (
+            <ul className="mt-1 space-y-1.5">
+              {pending.map((type) => (
+                <li
+                  key={type}
+                  className="clay-inset flex flex-wrap items-center justify-between gap-2 p-3"
+                >
+                  <span className="text-xs text-ink-800">
+                    {type}
+                    <span className="ml-1.5 text-ink-600">
+                      — {meetingCadenceRequirement(type)?.label ?? 'Requirement'} due
+                    </span>
+                  </span>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => logPending(type)}
+                      className="text-xs text-ink-600 underline decoration-dotted underline-offset-2 transition-colors hover:text-ink-900"
+                    >
+                      Log this meeting
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -218,7 +306,10 @@ export function CommitteeMeetings({
                     <span className="font-mono text-xs text-ink-600">{meeting.startTime}</span>
                   )}
                   <span className="text-xs text-ink-600">
-                    {MEETING_KIND_LABELS[meeting.kind] ?? meeting.kind} ·{' '}
+                    {/* The category first: it is what the compliance calendar counts,
+                        so it is the word that answers "which obligation did this
+                        discharge?". */}
+                    {meeting.type} · {MEETING_KIND_LABELS[meeting.kind] ?? meeting.kind} ·{' '}
                     {MEETING_STATUS_LABELS[meeting.status] ?? meeting.status}
                   </span>
                 </div>
@@ -234,11 +325,31 @@ export function CommitteeMeetings({
                 </p>
               )}
 
-              {meeting.agenda && (
-                <div className="mt-2">
-                  <p className="label">Agenda</p>
-                  <p className="whitespace-pre-wrap text-sm text-ink-600">{meeting.agenda}</p>
-                </div>
+              {meeting.subject && (
+                <p className="mt-2 text-sm font-medium text-ink-800">{meeting.subject}</p>
+              )}
+
+              {meeting.attendance.length > 0 && (
+                <p className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-ink-600">
+                  <UsersRound size={13} className="shrink-0" aria-hidden />
+                  {meeting.attendance
+                    .filter((row) => row.present)
+                    .map((row) => (
+                      <span key={`${row.memberId ?? 'guest'}:${row.name}`} className="chip">
+                        {row.name}
+                        {row.role && <span className="ml-1 text-ink-500">({row.role})</span>}
+                        {/* The reference badges an outside attendee 'EXT'. Kept, because
+                            a roster where guests are indistinguishable from members reads
+                            as better attended than it was — the same reason assessQuorum
+                            counts them separately. */}
+                        {isExternalAttendee(row) && (
+                          <span className="ml-1 font-semibold uppercase tracking-wide text-ink-500">
+                            ext
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                </p>
               )}
 
               {revealed ? (
@@ -386,9 +497,44 @@ function MeetingForm({
     return map
   }, [meeting])
 
+  /**
+   * Attendees who are not on the roster: a contractor's safety supervisor, an inspector,
+   * a visiting engineer.
+   *
+   * Held in component state rather than as form inputs because the list is built by
+   * adding to it, and there is no roster row to hang a checkbox off. They are seeded
+   * from the saved register on an amend, so editing a meeting does not silently drop
+   * everybody who was not a member — which, before this existed, is what a re-save did.
+   */
+  const [guests, setGuests] = useState<readonly AttendanceEntry[]>(
+    () => (meeting?.attendance ?? []).filter(isExternalAttendee),
+  )
+  const [guestName, setGuestName] = useState('')
+  const [guestDept, setGuestDept] = useState('')
+
+  function addGuest() {
+    const name = guestName.trim()
+    if (name === '') return
+    // The reference refuses a duplicate name rather than merging the rows. Kept: two
+    // lines with the same name on a signed roster is a register that disagrees with
+    // itself about who was in the room.
+    if (
+      guests.some((g) => g.name.toLowerCase() === name.toLowerCase()) ||
+      roster.some((m) => m.name.toLowerCase() === name.toLowerCase())
+    ) {
+      setMessage(`${name} is already on the attendance list.`)
+      return
+    }
+    setMessage(null)
+    const row = externalAttendee(name)
+    setGuests((current) => [...current, { ...row, dept: guestDept.trim() || row.dept }])
+    setGuestName('')
+    setGuestDept('')
+  }
+
   const startValues = useMemo(() => {
     if (initialValues) return initialValues
-    if (!meeting) return { kind: 'regular', heldOn: today }
+    if (!meeting) return { kind: 'regular', type: DEFAULT_MEETING_TYPE, heldOn: today }
     const values: Record<string, unknown> = {}
     for (const field of schema.fields) {
       const value = (meeting as unknown as Record<string, unknown>)[field.key]
@@ -415,12 +561,20 @@ function MeetingForm({
         return
       }
 
-      const attendance: AttendanceEntry[] = roster.map((row) => ({
-        memberId: row.id,
-        name: row.name,
-        present: form.get(`attend:${row.id}`) !== null,
-        apology: String(form.get(`apology:${row.id}`) ?? '').trim(),
-      }))
+      const attendance: AttendanceEntry[] = [
+        ...roster.map((row) => ({
+          memberId: row.id,
+          name: row.name,
+          present: form.get(`attend:${row.id}`) !== null,
+          apology: String(form.get(`apology:${row.id}`) ?? '').trim(),
+          // The role as typed on this register, defaulting to the roster's designation.
+          // Per-meeting rather than per-member because somebody's job title on the day
+          // is what the signed roster records, and roster rows are amended in place.
+          role: String(form.get(`role:${row.id}`) ?? '').trim() || row.designation,
+          dept: String(form.get(`dept:${row.id}`) ?? '').trim(),
+        })),
+        ...guests,
+      ]
 
       const sealed = await sealForWrite(values, schema, SEAL_CONTEXT)
 
@@ -528,15 +682,114 @@ function MeetingForm({
               </label>
               <input
                 type="text"
+                name={`role:${row.id}`}
+                defaultValue={saved?.role ?? row.designation}
+                placeholder="Role / affiliation"
+                disabled={busy}
+                aria-label={`Role or affiliation for ${row.name || row.id}`}
+                className="input w-40 py-1.5 text-xs"
+              />
+              <input
+                type="text"
+                name={`dept:${row.id}`}
+                defaultValue={saved?.dept ?? ''}
+                placeholder="Department"
+                disabled={busy}
+                aria-label={`Department for ${row.name || row.id}`}
+                className="input w-36 py-1.5 text-xs"
+              />
+              <input
+                type="text"
                 name={`apology:${row.id}`}
                 defaultValue={saved?.apology ?? ''}
                 placeholder="Reason if absent"
                 disabled={busy}
+                aria-label={`Reason ${row.name || row.id} was absent`}
                 className="input flex-1 py-1.5 text-xs"
               />
             </div>
           )
         })}
+      </fieldset>
+
+      {/* ── External attendees ────────────────────────────────────────────────
+          A contractor's supervisor, an inspector, a visiting engineer. They are
+          recorded because the minutes are the record of who was consulted, and the
+          printed roster has always had a line for them — but they are counted
+          separately by `assessQuorum` and never towards the quorum. A meeting with
+          eleven guests and two members is not a quorate committee meeting, however
+          well attended it looks. */}
+      <fieldset className="space-y-2">
+        <legend className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-ink-600">
+          <UsersRound size={15} className="shrink-0 text-ink-500" aria-hidden />
+          External attendees
+        </legend>
+        <p className="text-xs text-ink-600">
+          Anyone who was in the room but is not on the committee. They are recorded on the
+          register and named on the printed minutes, and they do not count towards the quorum.
+        </p>
+
+        {guests.length > 0 && (
+          <ul className="space-y-1">
+            {guests.map((guest) => (
+              <li key={guest.name} className="flex items-center gap-2 text-sm text-ink-800">
+                <span className="chip">
+                  {guest.name}
+                  <span className="ml-1 text-ink-500">
+                    ({guest.role}
+                    {guest.dept === '' ? '' : ` · ${guest.dept}`})
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGuests((c) => c.filter((g) => g.name !== guest.name))}
+                  disabled={busy}
+                  className="text-xs text-ink-600 underline decoration-dotted underline-offset-2 transition-colors hover:text-ink-900"
+                >
+                  Remove
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {/* Enter adds the attendee rather than submitting the meeting. These inputs sit
+            inside the form, so without this the obvious keystroke after typing a name
+            saves a half-finished record — and the name that was being typed is dropped
+            on the way, because it is not a form field. */}
+        <div
+          className="flex flex-wrap items-center gap-2"
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return
+            event.preventDefault()
+            addGuest()
+          }}
+        >
+          <input
+            type="text"
+            value={guestName}
+            onChange={(event) => setGuestName(event.target.value)}
+            placeholder="Name"
+            maxLength={200}
+            disabled={busy}
+            aria-label="External attendee name"
+            className="input w-56 py-1.5 text-xs"
+          />
+          <input
+            type="text"
+            value={guestDept}
+            onChange={(event) => setGuestDept(event.target.value)}
+            placeholder="Company or department"
+            maxLength={200}
+            disabled={busy}
+            aria-label="External attendee company or department"
+            className="input w-56 py-1.5 text-xs"
+          />
+          <button type="button" onClick={addGuest} disabled={busy} className="btn-ghost">
+            <Plus size={14} aria-hidden />
+            Add
+          </button>
+        </div>
       </fieldset>
 
       <div className="flex items-center gap-3 border-t border-clay-200 pt-4">

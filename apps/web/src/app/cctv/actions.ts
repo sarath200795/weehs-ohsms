@@ -5,7 +5,6 @@ import type { FieldDefinition, ModuleSchema } from '@weehs/domain'
 import {
   CAMERA_STATUS_LABELS,
   FOOTAGE_REQUEST_STATUS_LABELS,
-  isCameraStatus,
   isFootageRequestStatus,
 } from '@weehs/domain'
 import { requirePrincipal } from '@/server/session'
@@ -16,7 +15,7 @@ import {
   decideFootageRequest,
   getCctvSchema,
   recordHealthCheck,
-  setCameraStatus,
+  setCameraDefects,
   updateCamera,
 } from '@/server/cctv'
 import {
@@ -159,9 +158,10 @@ export async function updateCameraAction(
 /**
  * Record a check.
  *
- * The status consequence is decided by the domain, not here — this only reports what
- * happened, in the words the person holding the clipboard needs: whether the camera
- * they just looked at still counts as coverage or has been raised as a fault.
+ * The check writes the camera's reported status and its live defect list; there is
+ * no lifecycle consequence to report any more, because there is no lifecycle. What
+ * comes back is the plain fact the person holding the clipboard needs: what the
+ * camera now says about itself, and whether that changed.
  */
 export async function recordHealthCheckAction(
   name: string,
@@ -172,7 +172,7 @@ export async function recordHealthCheckAction(
     const principal = await requirePrincipal()
     const { status, statusChanged } = await recordHealthCheck(principal, name, {
       checkedOn: String(form.get('checkedOn') ?? ''),
-      reportedStatus: String(form.get('reportedStatus') ?? ''),
+      status: String(form.get('status') ?? ''),
       recording: String(form.get('recording') ?? ''),
       defects: form.getAll('defects').filter((v): v is string => typeof v === 'string'),
       note: String(form.get('note') ?? ''),
@@ -201,21 +201,31 @@ export async function recordHealthCheckAction(
 }
 
 /**
- * Move a camera along its repair cycle by hand.
+ * Raise or clear the faults standing against a camera.
  *
- * Needed alongside the check because a camera sent to a contractor has to be
- * markable as such, and because a camera returned to service when the next
- * scheduled check is weeks away should not have to wait for it.
+ * The reference's second modal. Needed alongside the check because a fault a
+ * contractor cleared between rounds has to be clearable without somebody claiming
+ * they went out and looked at the camera.
+ *
+ * `defectReportedOn` is passed through only when the form actually sent one. An
+ * absent key means "work it out", which is what applyCameraDefectReport does with
+ * the reference's nextReportedOn rules; sending '' would instead mean "clear it",
+ * and the two are different instructions.
  */
-export async function setCameraStatusAction(
+export async function setCameraDefectsAction(
   name: string,
   _prev: HealthCheckFormState,
   form: FormData,
 ): Promise<HealthCheckFormState> {
   try {
     const principal = await requirePrincipal()
-    const status = String(form.get('status') ?? '')
-    await setCameraStatus(principal, name, status)
+    const defects = form.getAll('defects').filter((v): v is string => typeof v === 'string')
+    const raw = form.get('defectReportedOn')
+
+    const { defects: saved, defectReportedOn } = await setCameraDefects(principal, name, {
+      defects,
+      ...(typeof raw === 'string' ? { defectReportedOn: raw } : {}),
+    })
 
     revalidatePath('/cctv')
     revalidatePath(`/cctv/${name}/edit`)
@@ -223,10 +233,12 @@ export async function setCameraStatusAction(
     return {
       ok: true,
       fieldErrors: [],
-      statusChanged: true,
-      message: `${name} is now “${
-        isCameraStatus(status) ? CAMERA_STATUS_LABELS[status] : status
-      }”.`,
+      statusChanged: false,
+      message:
+        saved.length === 0
+          ? `Nothing is standing against ${name} now.`
+          : `${saved.length} ${saved.length === 1 ? 'fault' : 'faults'} recorded against ${name}` +
+            `${defectReportedOn === '' ? ', with no date' : `, reported ${defectReportedOn}`}.`,
     }
   } catch (error) {
     if (error instanceof CctvInvalid) {
@@ -234,7 +246,7 @@ export async function setCameraStatusAction(
     }
     return {
       ...EMPTY_HEALTH_CHECK_FORM_STATE,
-      message: error instanceof Error ? error.message : 'Could not change the status',
+      message: error instanceof Error ? error.message : 'Could not record these faults',
     }
   }
 }

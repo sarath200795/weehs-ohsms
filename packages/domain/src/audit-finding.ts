@@ -99,6 +99,16 @@ export const AUDIT_STANDARDS = [
   'Company standard / internal procedure',
 ] as const
 
+/**
+ * What the `standard` field is pre-filled with.
+ *
+ * The reference's scheduler seeds `standard: 'ISO 45001:2018'` into its plan state
+ * and renders it as a FREE TEXT input, not a select — so AUDIT_STANDARDS is now a
+ * suggestion list rather than a closed vocabulary. See the `standard` field in
+ * schemas/internal-audit.ts for why the select was given up.
+ */
+export const DEFAULT_AUDIT_STANDARD: string = AUDIT_STANDARDS[0]
+
 export interface ClauseDefinition {
   /** Clause number as it is cited, e.g. `9.1.2`. */
   readonly ref: string
@@ -259,44 +269,82 @@ export const AUDIT_TYPE_LABELS: Readonly<Record<AuditType, string>> = {
  * makes that unrepresentable; a test in audit-finding.test.ts asserts it anyway,
  * because the derivation is one careless edit away from becoming a copy.
  *
- * ── Why these five, and why it is a pipeline ─────────────────────────────────
+ * ── Why these four, and why it is a pipeline ─────────────────────────────────
  *
  * Unlike equipment — whose statuses form a cycle, so it cannot use the shared
  * stage control — an audit runs strictly forwards, and each stage is a distinct
  * claim the organisation is making:
  *
- *   planned       scheduled, scope agreed, not yet performed
- *   fieldwork     the auditor is on site gathering evidence
- *   response      findings issued; the auditee is analysing cause and raising actions
- *   verification  the auditee has answered; the auditor is checking it worked
- *   closed        verified and finished
+ *   Planned                     scheduled, scope agreed, not yet performed
+ *   Reported                    findings issued; the auditee is correcting them
+ *   Submitted for Verification  the auditee has answered; the auditor is checking
+ *   Closed                      verified and finished
  *
  * That is exactly why the one-forward-at-a-time rule in workflow.ts matters here:
- * `planned → closed` in one move would record that an audit was performed,
+ * `Planned → Closed` in one move would record that an audit was performed,
  * findings answered and effectiveness verified, none of which happened. Backward
  * moves are allowed at any distance with a reason, which is what sending an
  * inadequate response back to the auditee is.
  *
- * The reference had four states (Planned / Reported / Submitted for Verification
- * / Closed) spread across two collections, with the auditee's work and the
- * auditor's verification both hiding inside "Reported". Splitting them is what
- * lets an SLA be set on each.
+ * ── These are the REFERENCE's literals, byte for byte ────────────────────────
+ *
+ * They are Title Case with spaces because the reference implementation stored its
+ * DISPLAY LABELS as its status values (`status: 'Submitted for Verification'`),
+ * and the decision to replicate the reference exactly was taken deliberately after
+ * the cost was raised. So this is a replicated mistake, recorded as one:
+ *
+ *   · a value with spaces and capitals is fragile in a Firestore rule (`status in
+ *     ['Submitted for Verification', …]` is one typo away from a rule that denies
+ *     silently rather than erroring),
+ *   · it is fragile as a composite-index key and as a rollup key,
+ *   · and it cannot be relabelled without a data migration, because the label IS
+ *     the value.
+ *
+ * A normalised vocabulary (`submitted_for_verification`) with a separate label map
+ * would fix all three. It is not done here, on purpose. If it is ever revisited,
+ * every literal below has to move together with `rules/53-audits.rules`
+ * (`isKnownStage` and the `status == 'Planned'` create pin) and this file's tests.
+ *
+ * An earlier build of this module split the reference's overloaded `Reported` into
+ * `fieldwork` + `response` so an SLA could sit on each. That split is given up
+ * here: the reference has one state covering both, and `slaDays` now hangs the
+ * response window off `Reported` alone.
  */
 export const AUDIT_STATUSES = [
-  'planned',
-  'fieldwork',
-  'response',
-  'verification',
-  'closed',
+  'Planned',
+  'Reported',
+  'Submitted for Verification',
+  'Closed',
 ] as const
 export type AuditStatus = (typeof AUDIT_STATUSES)[number]
 
+/**
+ * The words the AUDITOR sees on a task card, which is where the stage is acted on.
+ *
+ * The reference showed a different label for the same stored value on every screen
+ * — the auditor's card said "Verify Now" where the register said "In Verification"
+ * — so one label map cannot be right for both. This is the auditor's set;
+ * AUDIT_STATUS_REGISTER_LABELS below is the register's.
+ */
 export const AUDIT_STATUS_LABELS: Readonly<Record<AuditStatus, string>> = {
-  planned: 'Planned',
-  fieldwork: 'Fieldwork',
-  response: 'Awaiting response',
-  verification: 'Verification',
-  closed: 'Closed',
+  Planned: 'Needs Audit',
+  Reported: 'Correction Pending',
+  'Submitted for Verification': 'Verify Now',
+  Closed: 'Closed',
+}
+
+/**
+ * The words a READ-ONLY register or dashboard row uses for the same stored value.
+ *
+ * From the reference's FindingsRegister (`RECORD_LABEL`): a list is read by
+ * somebody scanning for outstanding work, and "Correction Pending" in a status
+ * column reads as an instruction to the reader rather than a state of the record.
+ */
+export const AUDIT_STATUS_REGISTER_LABELS: Readonly<Record<AuditStatus, string>> = {
+  Planned: 'Planned',
+  Reported: 'Open',
+  'Submitted for Verification': 'In Verification',
+  Closed: 'Closed',
 }
 
 export const isAuditStatus = (value: unknown): value is AuditStatus =>
@@ -307,36 +355,53 @@ export const isAuditStatus = (value: unknown): value is AuditStatus =>
 /**
  * What an auditor recorded against a clause.
  *
- * `conformity` is here — the reference had no way to record that a clause was
- * looked at and found satisfactory, only ways to record problems. That is a real
- * gap: an audit report consisting of three nonconformities and silence about the
- * other thirty clauses does not evidence that the other thirty were audited, and
- * "no finding" and "not audited" become the same thing. See the
- * `unassessed_clause` closure blocker, which depends on being able to record it.
+ * ── The reference's four stored values, in the reference's own order ─────────
  *
- * `opportunity_for_improvement` is kept distinct from `observation` because the
- * reference distinguished them and they mean different things: an observation is
- * a drift towards a nonconformity, an OFI is a suggestion where nothing is wrong.
- * Merging them would put improvement ideas into the nonconformity trend.
+ * `'Observation' | 'OFI' | 'Minor NC' | 'Major NC'`, taken verbatim from the
+ * `<select>` in the reference's Auditor Workplace. Same replication decision, and
+ * the same cost, as AUDIT_STATUSES: the stored value is a label, so it cannot be
+ * relabelled and it is duplicated into `rules/53-audits.rules` (`isKnownType`) as
+ * a string list a typo would silently break.
  *
- * Order is worst-last so `FINDING_TYPE_RANK` can be derived from it.
+ * ── What replicating this gave up ────────────────────────────────────────────
+ *
+ * An earlier build carried a fifth type, `conformity`, for recording that a clause
+ * WAS looked at and found satisfactory. The reference has no such type — it can
+ * only record problems — which means an audit report of three nonconformities and
+ * silence about the other thirty clauses does not evidence that the other thirty
+ * were audited: "no finding" and "not audited" look identical. I think that is a
+ * real defect in the reference and it is replicated here on purpose. The
+ * `unassessed_clause` closure blocker survives it, because ANY finding against a
+ * clause satisfies it and `Observation` — the reference's default type — is the
+ * lightest way to say "checked, nothing wrong".
+ *
+ * ── The order is the reference's, and it is odd ──────────────────────────────
+ *
+ * `FINDING_TYPE_RANK` is derived from this array's order, so worst must be last.
+ * The reference lists Observation before OFI, which makes an OFI rank as WORSE
+ * than an observation — backwards, since an observation is a drift towards a
+ * nonconformity and an OFI is a suggestion where nothing is wrong. Replicated as
+ * found; `worstFindingType` inherits it.
  */
-export const FINDING_TYPES = [
-  'conformity',
-  'opportunity_for_improvement',
-  'observation',
-  'minor_nc',
-  'major_nc',
-] as const
+export const FINDING_TYPES = ['Observation', 'OFI', 'Minor NC', 'Major NC'] as const
 export type FindingType = (typeof FINDING_TYPES)[number]
 
+/**
+ * The long labels the reference's capture `<select>` shows.
+ *
+ * Its read-only registers show the stored value itself ("OFI", "Minor NC") rather
+ * than these, which is why nothing here is a second map: a register renders
+ * `finding.findingType` directly.
+ */
 export const FINDING_TYPE_LABELS: Readonly<Record<FindingType, string>> = {
-  conformity: 'Conforming',
-  opportunity_for_improvement: 'Opportunity for improvement',
-  observation: 'Observation',
-  minor_nc: 'Minor nonconformity',
-  major_nc: 'Major nonconformity',
+  Observation: 'Observation',
+  OFI: 'Opp. for Improv. (OFI)',
+  'Minor NC': 'Minor Non-Conformance',
+  'Major NC': 'Major Non-Conformance',
 }
+
+/** What a new finding starts as, matching the reference's `type: 'Observation'`. */
+export const DEFAULT_FINDING_TYPE: FindingType = 'Observation'
 
 /** Higher is worse. Derived from FINDING_TYPES order so the two cannot disagree. */
 export const FINDING_TYPE_RANK: Readonly<Record<FindingType, number>> = Object.fromEntries(
@@ -346,19 +411,32 @@ export const FINDING_TYPE_RANK: Readonly<Record<FindingType, number>> = Object.f
 export const isFindingType = (value: unknown): value is FindingType =>
   typeof value === 'string' && (FINDING_TYPES as readonly string[]).includes(value)
 
-/** A nonconformity is a failure to meet a requirement. The other three are not. */
+/** A nonconformity is a failure to meet a requirement. The other two are not. */
 export const isNonconformity = (type: unknown): boolean =>
-  type === 'minor_nc' || type === 'major_nc'
+  type === 'Minor NC' || type === 'Major NC'
 
 /**
  * Does this finding oblige the auditee to do something?
  *
- * Only a nonconformity does. An observation is worth recording and worth reading
- * at the next audit; forcing a corrective action for one is how an audit
- * programme teaches people that mentioning anything creates paperwork, and the
- * next auditor stops mentioning things.
+ * ── Every finding does, and I think that is wrong ────────────────────────────
+ *
+ * True for all four types, because the reference's Auditee Workplace refuses to
+ * submit until EVERY finding carries a completed response ("Please provide a
+ * response for ALL findings before submitting"), regardless of type — and it
+ * computes an `auditeeDueDate` for every one, an OFI included.
+ *
+ * An earlier build returned true only for a nonconformity, on the reasoning that
+ * forcing a corrective action for an observation teaches people that mentioning
+ * anything creates paperwork, so the next auditor stops mentioning things. That
+ * reasoning still looks right to me, and it is given up here because replicating
+ * the reference's workflow was the decision. The consequence is real and worth
+ * naming: `auditClosureBlockers` now demands a cause analysis and an action for an
+ * OFI as well as for a major nonconformity.
+ *
+ * `isNonconformity` is unchanged and stays the narrow test — grading grounds still
+ * belong to Minor/Major NC alone.
  */
-export const requiresCorrectiveAction = (type: unknown): boolean => isNonconformity(type)
+export const requiresCorrectiveAction = (type: unknown): boolean => isFindingType(type)
 
 // ── Severity ───────────────────────────────────────────────────────────────
 
@@ -409,7 +487,8 @@ export interface NonconformityGrounds {
 }
 
 export interface NonconformityGrade {
-  readonly type: 'minor_nc' | 'major_nc'
+  /** One of FINDING_TYPES' two nonconformity literals. */
+  readonly type: 'Minor NC' | 'Major NC'
   /**
    * Why, in the words shown to the auditor. Empty for a minor NC — there is
    * nothing to justify.
@@ -448,7 +527,7 @@ export function gradeNonconformity(grounds: NonconformityGrounds): Nonconformity
     .filter((key) => grounds[key])
     .map((key) => GROUND_REASONS[key])
 
-  return reasons.length > 0 ? { type: 'major_nc', reasons } : { type: 'minor_nc', reasons: [] }
+  return reasons.length > 0 ? { type: 'Major NC', reasons } : { type: 'Minor NC', reasons: [] }
 }
 
 /** The grounds as recorded on a finding, with anything unset read as false. */
@@ -464,23 +543,26 @@ export function groundsOf(values: Readonly<Record<string, unknown>>): Nonconform
 // ── Response deadlines ───────────────────────────────────────────────────────
 
 /**
- * Working days an auditee has to answer a finding, by type.
+ * Days an auditee has to answer a finding, by type.
  *
- * From the reference, which used 7 days for a major NC, 15 for a minor and 30
- * otherwise. Those figures are conventional rather than statutory, and they are
- * named constants for that reason: an org whose certification body sets different
+ * Exactly the reference's `handleSave` arithmetic: `days = 30`, then 15 for a
+ * Minor NC and 7 for a Major NC, added to today and stored as `auditeeDueDate`.
+ * So an Observation and an OFI both get 30 — every finding carries a deadline,
+ * which is the other half of `requiresCorrectiveAction` returning true for all
+ * four. The figures are conventional rather than statutory, and they are named
+ * constants for that reason: an org whose certification body sets different
  * windows changes them here, once.
  *
- * `null` means there is nothing to answer — a conformity is a finding, but it
- * imposes no obligation, so it has no deadline rather than a very long one. A
- * long fake deadline is worse: it puts conformities on the overdue list.
+ * The type still admits `null` ("nothing to answer, so no deadline rather than a
+ * very long one") even though no entry uses it. `responseStatus` reaches that
+ * branch for an UNRECOGNISED type, which is the case that must not be reported as
+ * comfortably inside a window it does not have.
  */
 export const RESPONSE_DAYS_BY_TYPE: Readonly<Record<FindingType, number | null>> = {
-  conformity: null,
-  opportunity_for_improvement: null,
-  observation: 30,
-  minor_nc: 15,
-  major_nc: 7,
+  Observation: 30,
+  OFI: 30,
+  'Minor NC': 15,
+  'Major NC': 7,
 }
 
 export type ResponseState = 'not_required' | 'answered' | 'unknown' | 'within' | 'due_today' | 'overdue'
@@ -573,10 +655,11 @@ export const FINDING_STATE_LABELS: Readonly<Record<FindingState, string>> = {
 /**
  * Where a finding has got to, or null when it needs no corrective action.
  *
- * Null rather than a fourth state: a conformity or an observation is not "open",
- * and putting it in the same list as an unanswered major NC is how a dashboard
- * reports forty outstanding items when three are outstanding. Callers handle the
- * null — the same contract base.ts uses for a date it cannot read.
+ * Under the reference's vocabulary every recognised type needs one, so the null
+ * branch is now reached only by a finding whose type is unreadable — a record
+ * written against a schema this build does not know. Null rather than a fourth
+ * state, because a row that cannot be classified must not be counted as `open`:
+ * that is how a dashboard reports outstanding work that nobody can act on.
  */
 export function findingState(
   finding: Pick<FindingSummary, 'findingType' | 'respondedAt' | 'verifiedAt'>,
@@ -614,11 +697,30 @@ export interface Audit extends Staged {
   readonly schemaVersion: number
 
   readonly auditType: string
+  /**
+   * Free text, not a closed list — the reference renders it as an `<input>`
+   * seeded with DEFAULT_AUDIT_STANDARD. AUDIT_STANDARDS is the suggestion set.
+   */
   readonly standard: string
+  /** `criteria` in the reference: "Standard / Criteria Applied", e.g. a clause. */
+  readonly criteria: string
   /** Top-level clauses this audit covers, as `clauseOptionFor` values. */
   readonly clausesInScope: readonly string[]
   readonly scopeStatement: string
-  readonly departmentOrArea: string
+
+  /** The reference's `centerCode` — "Center / Point" beneath the site. */
+  readonly centerCode: string
+  /**
+   * The reference's three matrix columns, flattened onto the audit.
+   *
+   * It captured `dept`, `area` and `aspect` per ROW of an execution matrix, so one
+   * plan could send four auditors to four areas. We have no repeating-table field
+   * type, so they are three fields on one audit and one audit covers one area. See
+   * the header of schemas/internal-audit.ts.
+   */
+  readonly dept: string
+  readonly area: string
+  readonly aspect: string
 
   readonly plannedStartDate: CalendarDate | null
   readonly plannedEndDate: CalendarDate | null
@@ -626,7 +728,8 @@ export interface Audit extends Staged {
   readonly auditDate: CalendarDate | null
 
   readonly leadAuditor: string
-  readonly auditTeam: string
+  /** The reference's `team[]`, held as names. See the schema for why not a list. */
+  readonly team: string
   /** The process owner answering for the area. Must not be the lead auditor. */
   readonly auditee: string
 
@@ -676,6 +779,27 @@ export interface AuditFinding {
   readonly evidence: string
   /** Sealed. The auditee's cause analysis. Empty until they answer. */
   readonly rootCause: string
+  /**
+   * Sealed. "2. Immediate Correction" — what was done on the spot. Empty until
+   * the auditee answers.
+   */
+  readonly correction: string
+  /**
+   * Sealed. "3. Corrective / Preventive Action (CAPA)" — the long-term fix.
+   * Empty until the auditee answers.
+   */
+  readonly capa: string
+  /**
+   * "4. CAPA Owner". PLAIN, because a register filters and groups by it — the
+   * same rule that keeps the Action Tracker's owner plain. A name, matching the
+   * reference, not a uid.
+   */
+  readonly owner: string
+  /**
+   * "5. Target Closure Date". PLAIN, because the CAPA register sorts by it and
+   * derives "Overdue" from it, and ciphertext cannot be compared to a date.
+   */
+  readonly targetDate: CalendarDate | null
 
   readonly systemAbsent: boolean
   readonly repeatOfClosedFinding: boolean
@@ -759,6 +883,12 @@ export interface FindingSummary {
   readonly hasEvidence: boolean
   /** Whether a sealed cause analysis is present. */
   readonly hasRootCause: boolean
+  /** Whether a sealed "immediate correction" is present. */
+  readonly hasCorrection: boolean
+  /** Whether a sealed corrective/preventive action is present. */
+  readonly hasCapa: boolean
+  readonly owner: string
+  readonly targetDate: CalendarDate | null
   readonly actionRef: string | null
   readonly raisedAt: Instant
   readonly respondedAt: Instant | null
@@ -791,6 +921,10 @@ export function findingSummary(values: Readonly<Record<string, unknown>>): Findi
     severity: str('severity'),
     hasEvidence: filled(values['evidence']),
     hasRootCause: filled(values['rootCause']),
+    hasCorrection: filled(values['correction']),
+    hasCapa: filled(values['capa']),
+    owner: str('owner'),
+    targetDate: orNull('targetDate'),
     actionRef: orNull('actionRef'),
     raisedAt: str('raisedAt'),
     respondedAt: orNull('respondedAt'),
@@ -1034,7 +1168,7 @@ export function validateFinding(
     // the mirror failure, which is worse in a different way: a major NC nobody can
     // justify is one the auditee gets overturned, and every future major NC is
     // then negotiable.
-    if (type === 'minor_nc' && graded.type === 'major_nc') {
+    if (type === 'Minor NC' && graded.type === 'Major NC') {
       errors.push({
         field: 'findingType',
         message:
@@ -1042,7 +1176,7 @@ export function validateFinding(
           `a MAJOR nonconformity — change the grade, or untick the ground if it does not apply.`,
       })
     }
-    if (type === 'major_nc' && !anyGround) {
+    if (type === 'Major NC' && !anyGround) {
       errors.push({
         field: 'findingType',
         message:
@@ -1086,15 +1220,17 @@ export function validateFinding(
       })
     }
 
-    if (!blank(input['actionRef'])) {
-      errors.push({
-        field: 'actionRef',
-        message:
-          'Only a nonconformity takes a corrective action. There is nothing to correct here, and ' +
-          'an action raised against a conforming clause will sit on the tracker unclosable.',
-      })
-    }
+    // ── There is deliberately no "only a nonconformity takes an action" rule ──
+    //
+    // An earlier build refused `actionRef` on anything that was not a
+    // nonconformity. The reference opens its corrective-action modal for EVERY
+    // finding and will not let the auditee submit until all of them are answered,
+    // so an Observation carrying a CAPA is ordinary here rather than incoherent.
   }
+
+  // `targetDate` is not checked here: the schema declares it as a `date`, and
+  // validateAgainstSchema already rejects anything that is not one. A second
+  // message for the same mistake is the duplication this validator avoids.
 
   return errors
 }
@@ -1157,18 +1293,20 @@ export function auditClosureBlockers(context: AuditClosureContext): AuditClosure
     blockers.push({
       code: 'no_findings',
       message:
-        'Nothing was recorded against any clause. A clean audit is not an empty one — record a ' +
-        'conforming finding for each clause you checked, or an empty record is indistinguishable ' +
-        'from an audit that never took place.',
+        'Nothing was recorded against any clause. A clean audit is not an empty one — record an ' +
+        'Observation for each clause you checked, or an empty record is indistinguishable from ' +
+        'an audit that never took place.',
     })
   }
 
   // ── Every clause in scope must have been reported on ───────────────────────
   //
-  // Silence about a clause is not evidence that it conformed. The reference had no
-  // way to tell the two apart: its findings collection held only problems, so a
-  // clause with nothing against it might have been audited and found fine, or
-  // skipped, and the report looked identical either way.
+  // Silence about a clause is not evidence that it conformed. The reference cannot
+  // tell the two apart — its finding types record only problems, so a clause with
+  // nothing against it might have been audited and found fine, or skipped, and the
+  // report reads identically either way. This blocker is what closes that gap
+  // without adding a type the reference does not have: an `Observation` against
+  // the clause is the lightest way to evidence that it was looked at.
   const unassessed = audit.clausesInScope.filter(
     (clause) => !findings.some((f) => clauseIsInScope(f.clauseRef, [clause])),
   )
@@ -1178,7 +1316,7 @@ export function auditClosureBlockers(context: AuditClosureContext): AuditClosure
       message:
         `${unassessed.length === 1 ? 'One clause was' : `${unassessed.length} clauses were`} in ` +
         `scope with nothing recorded against ${unassessed.length === 1 ? 'it' : 'them'}: ` +
-        `${unassessed.join('; ')}. Record a finding — a conforming one is a finding — or take the ` +
+        `${unassessed.join('; ')}. Record a finding — an Observation is a finding — or take the ` +
         `clause out of scope. Saying nothing does not evidence that it conformed.`,
     })
   }
@@ -1195,18 +1333,46 @@ export function auditClosureBlockers(context: AuditClosureContext): AuditClosure
     })
   }
 
-  const nonconformities = findings.filter((f) => requiresCorrectiveAction(f.findingType))
+  // ── Two populations, deliberately different ───────────────────────────────
+  //
+  // `answerable` is every finding, because the reference will not let an auditee
+  // submit until all of them carry a completed response — an OFI included. See
+  // requiresCorrectiveAction, which records why that is replicated and why I think
+  // it is wrong.
+  //
+  // `nonconformities` stays the narrow set. A tracked Action Tracker entry and a
+  // verification are demanded only of a real nonconformity: raising a tracker
+  // action for every observation would fill the tracker with rows nobody can close,
+  // which is the pressure that stops auditors mentioning things at all.
+  const answerable = findings.filter((f) => requiresCorrectiveAction(f.findingType))
+  const nonconformities = findings.filter((f) => isNonconformity(f.findingType))
 
-  const withoutRootCause = nonconformities.filter((f) => !f.hasRootCause)
+  const withoutRootCause = answerable.filter((f) => !f.hasRootCause)
   if (withoutRootCause.length > 0) {
     blockers.push({
-      code: 'nonconformity_without_root_cause',
+      code: 'finding_without_root_cause',
       message:
         `${withoutRootCause.map((f) => f.refNo || f.id).join(', ')} ` +
         `${withoutRootCause.length === 1 ? 'has' : 'have'} no cause analysis. ISO 45001 §10.2 ` +
-        `requires the cause to be determined before the correction, because a nonconformity ` +
-        `closed without one documents that it happened but not why — which is the part that ` +
-        `prevents the next one.`,
+        `requires the cause to be determined before the correction, because a finding closed ` +
+        `without one documents that it happened but not why — which is the part that prevents ` +
+        `the next one.`,
+    })
+  }
+
+  // The reference's CAPA modal will not save without both: "2. Immediate
+  // Correction" (what was done on the spot) and "3. Corrective / Preventive Action"
+  // (what stops it recurring). They are separate questions and answering only the
+  // first is how the same finding comes back.
+  const withoutCapa = answerable.filter((f) => !f.hasCorrection || !f.hasCapa)
+  if (withoutCapa.length > 0) {
+    blockers.push({
+      code: 'finding_without_capa',
+      message:
+        `${withoutCapa.map((f) => f.refNo || f.id).join(', ')} ` +
+        `${withoutCapa.length === 1 ? 'is' : 'are'} missing an immediate correction or a ` +
+        `corrective/preventive action. Both are needed: the correction settles what was found, ` +
+        `the CAPA is what stops it happening again.`,
     })
   }
 
@@ -1294,9 +1460,9 @@ export function summariseFindings(
 /**
  * The worst finding type present, or null when there are none.
  *
- * `null` for an empty list rather than 'conformity': an audit with no findings
- * has not established that anything conforms, and reporting it as conforming is
- * the reassuring-answer failure this module exists to avoid.
+ * `null` for an empty list rather than 'Observation': an audit with no findings
+ * has not established that anything conforms, and reporting it as the mildest
+ * grade is the reassuring-answer failure this module exists to avoid.
  */
 export function worstFindingType(
   findings: readonly Pick<FindingSummary, 'findingType'>[],

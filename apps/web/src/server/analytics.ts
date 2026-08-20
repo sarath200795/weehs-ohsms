@@ -267,16 +267,17 @@ async function gatherFacts(
   }))
 
   const training: TrainingRequirementFact[] = trainingRows.map((r) => ({
-    // The blind-index digest, never a name. Two records for the same person and course
-    // collapse to one requirement through this, and it joins to nothing readable.
-    personKey: str(r['idx_personId'], str(r['personKey'])),
-    courseCode: str(r['courseCode']),
+    // The employee's uid. Two records for the same person and course collapse to one
+    // requirement through this. It is plain rather than a blind-index digest because
+    // the training module now binds a record to a real member — the person's NAME is
+    // what stays sealed, and this never joins to it here.
+    personKey: str(r['employeeUid'], str(r['personKey'])),
+    courseId: str(r['courseId']),
     siteId: str(r['siteId']),
-    jobFunction: str(r['jobFunction']),
-    outcome: str(r['outcome']),
+    // The course's category, snapshotted onto the record. It replaces the
+    // `jobFunction` this map used to read, which no training write path fills.
+    category: str(r['category']),
     expiresOn: nStr(r['expiresOn']),
-    validityMonths: nNum(r['validityMonths']),
-    refresherDueOn: nStr(r['refresherDueOn']),
   }))
 
   return {

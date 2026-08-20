@@ -12,7 +12,6 @@ import {
 } from '@weehs/domain'
 import { asc, isIn, type Repository } from '@weehs/ports'
 import {
-  CAMERA_STATUS_REFUSAL_MESSAGES,
   CCTV_COLLECTION,
   CCTV_FOOTAGE_REQUEST_COLLECTION,
   CCTV_FOOTAGE_REQUEST_MODULE_ID,
@@ -20,28 +19,31 @@ import {
   CCTV_MODULE_ID,
   CCTV_SCHEMA,
   FOOTAGE_DECISION_MESSAGES,
+  applyCameraDefectReport,
   applyFootageDecision,
   applyHealthCheck,
   cameraTarget,
   canCreateCamera,
   canDecideFootageRequest,
-  canDecommissionCamera,
   canRecordHealthCheck,
+  canRemoveCamera,
+  canReportCameraDefects,
   canRequestFootage,
   canUpdateCamera,
   canViewCctv,
   footageRequestTarget,
-  isCameraStatus,
   isFootageRequestStatus,
-  refuseCameraStatusChange,
+  normaliseCameraStatus,
   refuseFootageDecision,
   validateCamera,
+  validateCameraDefectReport,
   validateFootageRequest,
   validateHealthCheck,
   type Camera,
   type CameraInput,
   type CameraStatus,
   type CameraType,
+  type CameraDefectReportInput,
   type FootageRequest,
   type FootageRequestInput,
   type FootageRequestStatus,
@@ -143,10 +145,12 @@ export class DuplicateCameraName extends Error {
 }
 
 /**
- * A refused status change or footage decision.
+ * A refused footage decision.
  *
  * Carries the machine-readable refusal alongside the message, so a caller can
- * branch on it without parsing prose.
+ * branch on it without parsing prose. Cameras no longer raise one of these: they
+ * have no lifecycle to refuse a move along, only a reported status that whoever
+ * looked at the device writes down.
  */
 export class CctvTransitionRefused extends Error {
   readonly status = 409
@@ -325,15 +329,21 @@ const number = (value: unknown): number | null => {
  * and a rule read one without a "does it exist" dance. `undefined` would also be
  * rejected by the Firestore SDK.
  *
- * `status`, `reportedStatus`, `recording` and `checks` are NOT taken from the
- * submission. They are observation and workflow, not data entry, and a form that
- * could set them would let whoever created a camera declare it healthy in the same
- * action — the same reasoning as `status` in workflow.ts.
+ * `status` IS taken from the submission, because the reference's add/edit modal
+ * captured it and this module replicates that modal. `recording`, `defects`,
+ * `defectReportedOn` and `checks` are not: they are observations, written by a
+ * check or by the defects editor, which is where the reference captured them too
+ * (a separate per-row modal, never the add/edit form).
+ *
+ * `siteName` is denormalised from the site register rather than typed, exactly as
+ * the reference's site picker did it, so an export or a roll-up reads without a
+ * join.
  */
 function buildCamera(
   schema: ModuleSchema,
   values: Values,
-  site: Pick<Site, 'siteId' | 'region' | 'entity'>,
+  site: Pick<Site, 'siteId' | 'region' | 'entity' | 'name'>,
+  nowIso: string,
   existing?: Camera,
 ): CameraInput {
   const merged: Record<string, unknown> = { ...(existing ?? {}), ...values }
@@ -353,8 +363,22 @@ function buildCamera(
     return existing?.[key as keyof Camera] ?? null
   }
 
+  // A submitted status wins; otherwise whatever is stored; otherwise `unknown`.
+  //
+  // `unknown` rather than the reference form's default of 'online': claiming a
+  // brand-new camera is up would put a green number on a dashboard that nobody has
+  // verified. It is the reference's own STORED fallback (its cameraShape coerces a
+  // blank status to 'unknown'), so this is the more careful of its two answers
+  // rather than a third one.
+  const submittedStatus = text(pick('status'))
+  const status: CameraStatus =
+    submittedStatus !== null
+      ? normaliseCameraStatus(submittedStatus)
+      : (existing?.status ?? 'unknown')
+
   return {
     siteId: site.siteId,
+    siteName: site.name,
     region: site.region,
     entity: site.entity,
     // Stamped from the schema in force, because the values have just been validated
@@ -363,11 +387,13 @@ function buildCamera(
     schemaVersion: schema.version,
     name: text(pick('name')) ?? '',
     cameraType: (text(pick('cameraType')) ?? '') as CameraType,
-    make: text(pick('make')),
+    // No input renders this — the reference's "Make / model" box writes only
+    // `model`, and `make` arrived through its CSV import, which is not built here.
+    // Carried forward so an imported value survives an edit.
+    make: existing?.make ?? null,
     model: text(pick('model')),
-    locationDetail: text(pick('locationDetail')) ?? '',
-    coverageArea: text(pick('coverageArea')) ?? '',
-    recorderId: text(pick('recorderId')) ?? '',
+    location: text(pick('location')) ?? '',
+    dvrId: text(pick('dvrId')) ?? '',
     channel: text(pick('channel')),
     ipAddress: text(pick('ipAddress')),
     // Cast through `as number` only after validateCamera has had a chance to reject
@@ -377,12 +403,13 @@ function buildCamera(
     checkIntervalDays: number(pick('checkIntervalDays')) as number,
     commissionedOn: text(pick('commissionedOn')),
     notes: text(pick('notes')),
-    status: existing?.status ?? 'in_service',
-    // A brand-new camera has said nothing about itself yet. `unknown` rather than
-    // `online`: claiming it is up would put a green number on a dashboard that
-    // nobody verified. The reference made the same call for the same reason.
-    reportedStatus: existing?.reportedStatus ?? 'unknown',
+    status,
+    // Moves only when the status does, so a status with no timestamp cannot be
+    // told apart from a stale one.
+    statusAt: existing && existing.status === status ? existing.statusAt : nowIso,
     recording: existing?.recording ?? 'unknown',
+    defects: existing?.defects ?? [],
+    defectReportedOn: existing?.defectReportedOn ?? '',
     checks: existing?.checks ?? [],
   }
 }
@@ -461,7 +488,8 @@ export async function createCamera(
   const resolved = resolveSite(sites, values['siteId'])
   if ('error' in resolved) throw new CctvInvalid([resolved.error])
 
-  const input = buildCamera(schema, values, resolved.site)
+  const nowIso = new Date(createClock().now()).toISOString()
+  const input = buildCamera(schema, values, resolved.site, nowIso)
   const errors = validateCameraSubmission(schema, values, input)
   if (errors.length > 0) throw new CctvInvalid(errors)
 
@@ -508,7 +536,8 @@ export async function updateCamera(
   // different camera. Forcing it back means a stale or crafted form cannot make the
   // record's identity disagree with its id.
   const submitted = { ...values, name: current.name }
-  const merged = buildCamera(schema, submitted, resolved.site, current)
+  const nowIso = new Date(createClock().now()).toISOString()
+  const merged = buildCamera(schema, submitted, resolved.site, nowIso, current)
 
   const errors = validateCameraSubmission(schema, submitted, merged)
   if (errors.length > 0) throw new CctvInvalid(errors)
@@ -528,14 +557,20 @@ export async function updateCamera(
     )
   }
 
-  // status, reportedStatus, recording and checks move only through
-  // recordHealthCheck and setCameraStatus, which is what keeps the check log
-  // append-only and the repair cycle auditable.
+  // `recording`, the live defect pair and the check log move only through
+  // recordHealthCheck and setCameraDefects, which is what keeps the log
+  // append-only and stops an edit quietly clearing a fault nobody has fixed.
+  //
+  // `status` is NOT in this list: the reference put the reported status on the
+  // add/edit modal and it stays there. A monitoring integration writing statuses
+  // would want a narrower path of its own — the reference had one (`setStatus`,
+  // which also stamped `statusAt`) precisely so a poll could not clobber
+  // hand-maintained inventory fields. Recorded as a gap; there is no poll yet.
   const {
     name: _name,
-    status: _status,
-    reportedStatus: _reported,
     recording: _recording,
+    defects: _defects,
+    defectReportedOn: _reportedOn,
     checks: _checks,
     ...patch
   } = merged
@@ -545,10 +580,11 @@ export async function updateCamera(
 /**
  * Record a physical check of a camera.
  *
- * The status consequence is computed by the domain (statusAfterHealthCheck), not
- * decided here: a fault raises `fault_reported`, a clean check returns the camera to
- * service. Putting that rule in the domain is what stops this handler and the next
- * caller from disagreeing about whether a wrongly-angled camera is still in service.
+ * A check writes four things: the appended log entry, the camera's reported
+ * status, and the live defect pair the reference kept on the device. There is no
+ * status ROUTING any more — a camera found dark is `offline`, full stop, because
+ * the four-state lifecycle a check used to move it into never existed in the
+ * reference.
  *
  * The check log is append-only. Nothing in this module rewrites or removes a past
  * check — a history that can be edited is not evidence that an area was covered.
@@ -578,72 +614,74 @@ export async function recordHealthCheck(
   if (errors.length > 0) throw new CctvInvalid(errors)
 
   const clock = createClock()
-  const { check, status } = applyHealthCheck(
+  const now = clock.now()
+  const { check, status, defects, defectReportedOn } = applyHealthCheck(
     current,
     {
       checkedOn: (input.checkedOn ?? '').trim(),
-      reportedStatus: (input.reportedStatus ?? '').trim(),
+      status: (input.status ?? '').trim(),
       recording: (input.recording ?? '').trim(),
       defects: input.defects ?? [],
       note: input.note ?? '',
     },
     principal.uid,
-    clock.now(),
+    now,
   )
 
   await repo.update<Camera>(CCTV_COLLECTION, name, {
     checks: [...current.checks, check],
-    status,
     // The camera's headline status mirrors the latest check, so a list can be
     // filtered and sorted without reading every check log. The log remains the
     // record of how it got there.
-    reportedStatus: check.reportedStatus,
+    status,
+    statusAt: new Date(now).toISOString(),
     recording: check.recording,
+    // The observation replaces the live list outright — a check is a complete
+    // statement about the camera, which is why the reference needed no separate
+    // rule for clearing a fault.
+    defects,
+    defectReportedOn,
   } as Partial<Camera>)
 
   return { status, statusChanged: status !== current.status }
 }
 
 /**
- * Move a camera along its repair cycle by hand.
+ * Raise or clear defects on a camera, and record the day they were found.
  *
- * Separate from updateCamera because a status change is a workflow event, not a
- * field edit: it is what says a camera has gone to the contractor. Without it a
- * camera a check sent to `fault_reported` could only come back by being physically
- * re-checked, and a camera away for repair could never be marked as such.
+ * The reference's second modal, as a server path. It is separate from the check
+ * because the two are different acts: a check is a round somebody walked, and this
+ * is a correction to what is currently standing against the device — a fault
+ * cleared by a contractor between rounds, or a date typed in wrong.
+ *
+ * Held to `edit:cctv`, the same authority as a check. The date rules live in the
+ * domain (applyCameraDefectReport / validateCameraDefectReport) so this handler and the form
+ * cannot disagree about when a fault was found.
  */
-export async function setCameraStatus(
+export async function setCameraDefects(
   principal: Principal,
   name: string,
-  status: string,
-): Promise<void> {
+  input: CameraDefectReportInput,
+): Promise<{ defects: readonly string[]; defectReportedOn: string }> {
   const repo = repoFor(principal)
   const current = await repo.get<Camera>(CCTV_COLLECTION, name)
   if (!current || current.deletedAt !== null) throw new CameraNotFound(name)
   if (!canViewCctv(principal, cameraTarget(current))) throw new CameraNotFound(name)
 
-  const target = cameraTarget(current)
-
-  // Decommissioning is held to the DELETE authority, not edit. Taking a camera out
-  // of service removes coverage of an area, and `delete:cctv` is excluded from a
-  // Site Admin's permissions for exactly that kind of decision. Everything else on
-  // the repair cycle is an edit.
-  const authorised =
-    status === 'decommissioned'
-      ? canDecommissionCamera(principal, target)
-      : canUpdateCamera(principal, target, target)
-  if (!authorised) {
-    throw new ForbiddenError(status === 'decommissioned' ? 'delete:cctv' : 'edit:cctv')
+  if (!canReportCameraDefects(principal, cameraTarget(current))) {
+    throw new ForbiddenError('edit:cctv')
   }
 
-  const refusal = refuseCameraStatusChange(current.status, status)
-  if (refusal) {
-    throw new CctvTransitionRefused(refusal, CAMERA_STATUS_REFUSAL_MESSAGES[refusal])
-  }
-  // Narrowed by refuseCameraStatusChange, which returns 'unknown_to' otherwise.
-  if (!isCameraStatus(status)) throw new CctvTransitionRefused('unknown_to', 'Unknown status')
+  const sites = await cctvSites(principal)
+  const site = sites.find((s) => s.siteId === current.siteId)
+  const today = site ? todayAtSite(site) : todayAtSite({ timeZone: 'UTC' })
 
-  await repo.update<Camera>(CCTV_COLLECTION, name, { status } as Partial<Camera>)
+  const errors = validateCameraDefectReport(input, today)
+  if (errors.length > 0) throw new CctvInvalid(errors)
+
+  const patch = applyCameraDefectReport(current, input, today)
+  await repo.update<Camera>(CCTV_COLLECTION, name, patch as Partial<Camera>)
+  return patch
 }
 
 /**
@@ -660,7 +698,7 @@ export async function retireCamera(principal: Principal, name: string): Promise<
   if (!current || current.deletedAt !== null) throw new CameraNotFound(name)
   if (!canViewCctv(principal, cameraTarget(current))) throw new CameraNotFound(name)
 
-  if (!canDecommissionCamera(principal, cameraTarget(current))) {
+  if (!canRemoveCamera(principal, cameraTarget(current))) {
     throw new ForbiddenError('delete:cctv')
   }
 
@@ -761,7 +799,7 @@ export async function createFootageRequest(
     entity: camera.entity,
     schemaVersion: schema.version,
     cameraName: camera.name,
-    coverageArea: camera.coverageArea,
+    cameraLocation: camera.location,
     retentionDays: camera.retentionDays,
     purpose: text(values['purpose']) ?? '',
     // Arrives sealed. Kept as-is — the server must not attempt to read or normalise

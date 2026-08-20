@@ -32,8 +32,18 @@
       // the coarse copy, and the fine-grained question (is THIS move legal from
       // THIS stage) is decided by refuseTransition in the server layer, because a
       // rule cannot compare positions in a sequence.
+      //
+      // ── These strings have spaces and capitals, and that is the risk ────────
+      //
+      // They are the reference implementation's display labels, stored verbatim as
+      // status values. The rules language cannot import, so this is a hand-typed
+      // second copy of AUDIT_STATUSES, and a mistyped one fails in the worst
+      // direction available: a status the domain writes but this list does not
+      // contain makes `isValidAudit` false, and the write is DENIED with no error
+      // that names the cause. Any edit to AUDIT_STATUSES has to land here in the
+      // same commit; tests/rules/audits.test.ts is what catches it if it does not.
       function isKnownStage(status) {
-        return status in ['planned', 'fieldwork', 'response', 'verification', 'closed'];
+        return status in ['Planned', 'Reported', 'Submitted for Verification', 'Closed'];
       }
 
       function isValidAudit(data) {
@@ -83,7 +93,7 @@
       //
       // That shared helper also pins `siteId`, which is right for an incident — an
       // event happened where it happened. An audit is a planned activity that can
-      // legitimately be re-pointed at another site while it is still `planned`, so
+      // legitimately be re-pointed at another site while it is still `Planned`, so
       // the audit fields are pinned here and the site is allowed to change,
       // guarded instead by requiring authority over BOTH placements on update.
       function auditFieldsUnchanged() {
@@ -116,7 +126,7 @@
                     // An audit starts at the beginning of its own workflow, with
                     // an empty trail. Arriving already closed would record that
                     // findings were raised, answered and verified in one write.
-                    && request.resource.data.status == 'planned'
+                    && request.resource.data.status == 'Planned'
                     && request.resource.data.stageHistory.size() == 0
                     && request.resource.data.deletedAt == null;
 
@@ -167,13 +177,16 @@
       // reason those three fields are encrypted.
       match /findings/{findingId} {
 
+        // FINDING_TYPES in packages/domain, hand-copied. Same hazard as
+        // isKnownStage above: these are the reference implementation's display
+        // labels stored as values, so 'Minor NC' typed with the wrong spacing
+        // denies every finding of that type without raising anything anyone sees.
         function isKnownType(type) {
-          return type in ['conformity', 'opportunity_for_improvement', 'observation',
-                          'minor_nc', 'major_nc'];
+          return type in ['Observation', 'OFI', 'Minor NC', 'Major NC'];
         }
 
         function isNc(type) {
-          return type in ['minor_nc', 'major_nc'];
+          return type in ['Minor NC', 'Major NC'];
         }
 
         // The sealed fields must actually be sealed. This is the coarse half of
@@ -215,14 +228,14 @@
         // unjustifiable major finding is one the auditee overturns, and every
         // later major finding is then negotiable.
         function majorIsJustified(data) {
-          return data.findingType != 'major_nc'
+          return data.findingType != 'Major NC'
             || data.systemAbsent
             || data.repeatOfClosedFinding
             || data.immediateRiskOfSeriousHarm
             || data.legalBreach;
         }
 
-        // Only a nonconformity carries grading grounds. A `conformity` with
+        // Only a nonconformity carries grading grounds. An `Observation` with
         // `legalBreach: true` is a record whose type and content disagree, and
         // which one a trend chart believes becomes a coin toss.
         function groundsMatchType(data) {

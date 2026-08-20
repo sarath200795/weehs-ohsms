@@ -49,6 +49,19 @@ export interface AuditStageControlProps {
   readonly blockerCount: number
 }
 
+/**
+ * A stage as a word, whatever the org named it.
+ *
+ * Under the replicated vocabulary the stored value already IS a display label
+ * ('Submitted for Verification'), so this is close to a no-op for the shipped
+ * stages — and it is kept rather than swapped for AUDIT_STATUS_LABELS because
+ * `workflow` comes from the ORG's schema, which an admin may have renamed. A map
+ * keyed on the four shipped literals would print a raw key for anything else.
+ *
+ * AUDIT_STATUS_LABELS is deliberately not used here for a second reason: those are
+ * the reference's task-card prompts ("Verify Now"), which read as instructions.
+ * A progress trail states where the record IS, not what to do about it.
+ */
 const humanise = (stage: string) =>
   stage.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase())
 

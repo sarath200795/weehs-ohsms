@@ -1,7 +1,7 @@
 import Link from 'next/link'
 import {
   AUDIT_STATUSES,
-  AUDIT_STATUS_LABELS,
+  AUDIT_STATUS_REGISTER_LABELS,
   AUDIT_TYPE_LABELS,
   canCreateAudit,
   canUpdateAudit,
@@ -208,8 +208,13 @@ function StageTable({
 }) {
   if (audits.length === 0) return null
 
+  // The REGISTER wording, not the auditor-card wording. The reference shows a
+  // different label per screen for the same stored value: an auditor's task card
+  // says "Correction Pending" where its findings register says "Open". A section
+  // heading over a list of records is the second case — "Correction Pending (4)"
+  // reads as an instruction to whoever is looking rather than a state of the four.
   const label = isAuditStatus(stage)
-    ? AUDIT_STATUS_LABELS[stage]
+    ? AUDIT_STATUS_REGISTER_LABELS[stage]
     : stage.replace(/_/g, ' ')
 
   return (
@@ -298,7 +303,11 @@ function StageTable({
                   <Td className="text-ink-600">{auditRecord.standard}</Td>
                   <Td className="text-ink-600">
                     {siteName.get(auditRecord.siteId) ?? auditRecord.siteId}
-                    {auditRecord.departmentOrArea ? ` · ${auditRecord.departmentOrArea}` : ''}
+                    {/* Department and area only; `aspect` is a sentence and would
+                        wrap the column. It is on the detail page. */}
+                    {[auditRecord.dept, auditRecord.area].filter((v) => v).length > 0
+                      ? ` · ${[auditRecord.dept, auditRecord.area].filter((v) => v).join(' · ')}`
+                      : ''}
                   </Td>
                   <Td className="font-mono text-xs tabular-nums text-ink-700">
                     {auditRecord.plannedStartDate ?? '—'}

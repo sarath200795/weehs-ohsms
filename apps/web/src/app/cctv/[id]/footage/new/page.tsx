@@ -88,8 +88,15 @@ export default async function NewFootageRequestPage({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink-900">Request footage</h1>
           <p className="mt-1 text-sm text-ink-600">
-            From <span className="font-mono">{camera.name}</span>, which covers{' '}
-            <strong>{camera.coverageArea}</strong>. Your reason and the recipient are encrypted in
+            From <span className="font-mono">{camera.name}</span>
+            {camera.location ? (
+              <>
+                , which covers <strong>{camera.location}</strong>
+              </>
+            ) : (
+              ''
+            )}
+            . Your reason and the recipient are encrypted in
             this browser before they are sent — the server never sees either. A single request
             covers at most {FOOTAGE_WINDOW_MAX_DAYS} days, because a disclosure has to be
             proportionate to the reason for it.

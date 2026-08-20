@@ -62,6 +62,51 @@
         return s in ['planned', 'conducted', 'debriefed', 'closed'];
       }
 
+      // ── The filed grade, spelled as the reference spells it ────────────────
+      //
+      // 'Pass with actions' — spaces, capital P, lower-case w. These are DISPLAY
+      // LABELS used as stored values, which is a shape this file would not have
+      // chosen; it is here because replicating the reference's stored vocabulary was
+      // a deliberate decision, and normalising to `pass_with_actions` would mean an
+      // org's imported records read as an unknown grade.
+      //
+      // The cost lands exactly here. A rule that spells a status the records do not
+      // carry does not error — it DENIES, and a denied drill write presents to a
+      // safety officer as a save button that does nothing. So this list and
+      // DRILL_RECORDED_OUTCOMES in packages/domain/src/drill.ts change together, in
+      // one commit, or not at all.
+      //
+      // Read with `.get(..., '')` rather than as `d.outcome`, deliberately: a drill
+      // written before this field existed has no such key, and a missing key is an
+      // evaluation error in this language, which denies. Every record that predates
+      // the field would have become unwritable — silently.
+      function isKnownOutcome(d) {
+        return d.get('outcome', '') in ['', 'Pass', 'Pass with actions', 'Fail'];
+      }
+
+      // The two scenario sub-types, from DRILL_FIRE_SOURCES and
+      // DRILL_MEDICAL_INCIDENT_TYPES. Stored as the reference's ids, which are the
+      // only values in this module where the stored string is not the label.
+      //
+      // Which scenario each belongs to is NOT checked here. That is a cross-field
+      // rule — a fire source is legitimate on a Fire Emergency and nowhere else —
+      // and validateDrill states it where the person filling the form is told why.
+      // A rule holds the shape; the API layer holds the coherence.
+      function isKnownSubtypes(d) {
+        return d.get('fireSource', '') in [
+                 '', 'electrical-panel', 'flammable-liquid', 'solid-material',
+                 'vehicle-equipment', 'other'
+               ]
+          && d.get('medicalIncidentType', '') in ['', 'cardiac-arrest', 'fracture', 'heart-attack'];
+      }
+
+      // 0–100, or not scored. A percentage outside that range is not a stricter
+      // reading of the protocol, it is a broken write.
+      function isScoreOrNull(d) {
+        return d.get('score', null) == null
+          || (d.score is number && d.score >= 0 && d.score <= 100);
+      }
+
       // ── The numbers stay plain, so the rules can actually check them ────────
       //
       // Every measurement on a drill record is unencrypted (see the note on the
@@ -89,6 +134,9 @@
         return isKnownScenario(d.drillType)
           && isKnownEventType(d.eventType)
           && isKnownStage(d.status)
+          && isKnownOutcome(d)
+          && isKnownSubtypes(d)
+          && isScoreOrNull(d)
           && d.ref is string
           && d.assemblyPointVerified is bool
           && d.teamsAlerted is list

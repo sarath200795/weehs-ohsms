@@ -9,16 +9,15 @@ import {
   HardDrive,
   Lock,
   Pencil,
+  TriangleAlert,
   Video,
-  Wrench,
   type LucideIcon,
 } from 'lucide-react'
 import { CameraForm } from '@/components/cctv-form'
 import {
-  CameraStatusForm,
+  CameraDefectsForm,
   HealthCheckForm,
   type DefectOption,
-  type StatusTransition,
 } from '@/components/cctv-health-check-form'
 import {
   CameraHealthBadges,
@@ -30,27 +29,23 @@ import { getPrincipal } from '@/server/session'
 import { CameraNotFound, cctvSites, getCamera, getCctvSchema, todayAtSite } from '@/server/cctv'
 import {
   recordHealthCheckAction,
-  setCameraStatusAction,
+  setCameraDefectsAction,
   updateCameraAction,
 } from '../../actions'
 import {
-  CAMERA_DEFECTS,
-  CAMERA_STATUS_LABELS,
-  CAMERA_STATUS_TRANSITIONS,
   CHECK_NOTE_MAX,
+  REPORTABLE_CAMERA_DEFECTS,
   cameraDefectDefinition,
   cameraHealth,
   cameraTarget,
   canCreateCamera,
-  canDecommissionCamera,
   canRecordHealthCheck,
+  canReportCameraDefects,
   canRequestFootage,
   canUpdateCamera,
   checkDueState,
   checksNewestFirst,
-  defectOpenSince,
   type Camera,
-  type CameraStatus,
 } from '@weehs/domain'
 
 export const dynamic = 'force-dynamic'
@@ -64,10 +59,20 @@ export const dynamic = 'force-dynamic'
 //
 // ── The health badge on this page is deliberately less certain ────────────────
 //
-// The recorder-outage inference needs the whole estate to work: it asks whether
-// EVERY camera on a recorder is dark. From one camera's page that cannot be
+// The outage inference needs the whole estate to work: it asks whether EVERY camera
+// on a DVR — or at a site — is dark. From one camera's page neither can be
 // established, so this page reports the camera's own state and points at the
-// register for the cascade rather than guessing.
+// register for the cascade rather than guessing. A camera shown here as "Offline ·
+// Device fault" may well be one of a dozen under a dead switch; the register is
+// where that is visible.
+//
+// ── Two ways to change what is standing against a camera ─────────────────────
+//
+// "Record a check" is a round somebody walked, on a day. "Faults standing now" is a
+// correction between rounds. The reference split them the same way, into an
+// add/edit modal and a separate Defects modal, and the split matters: merging them
+// would mean the only way to clear a fault a contractor fixed was to claim you had
+// been out to look at the camera.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default async function CameraDetailPage({
@@ -98,7 +103,7 @@ export default async function CameraDetailPage({
   const target = cameraTarget(camera)
   const editable = canUpdateCamera(principal, target, target)
   const canCheck = canRecordHealthCheck(principal, target)
-  const canDecommission = canDecommissionCamera(principal, target)
+  const canRaiseDefects = canReportCameraDefects(principal, target)
   const canRequest = canRequestFootage(principal, target)
 
   const site = sites.find((s) => s.siteId === camera.siteId)
@@ -118,13 +123,14 @@ export default async function CameraDetailPage({
       canCreateCamera(principal, { siteId: s.siteId, region: s.region, entity: s.entity }),
   )
 
-  const defectOptions: DefectOption[] = CAMERA_DEFECTS.map((definition) => ({
+  // REPORTABLE, not every defect: `offline` is derived from the reported status,
+  // and offering it as a tick box would let someone mark a streaming camera
+  // offline and have the two disagree for ever. The reference's own rule.
+  const defectOptions: DefectOption[] = REPORTABLE_CAMERA_DEFECTS.map((definition) => ({
     value: definition.code,
     label: definition.label,
     blindsCamera: definition.blindsCamera,
   }))
-
-  const transitions = statusOptions(camera.status, canDecommission)
 
   return (
     <main className="mx-auto max-w-3xl px-6 py-10">
@@ -146,20 +152,43 @@ export default async function CameraDetailPage({
           </div>
         </div>
         <p className="mt-3 text-sm text-ink-800">
-          Covers <strong>{camera.coverageArea}</strong>; mounted {camera.locationDetail}.
+          {camera.location ? (
+            <>
+              Covers <strong>{camera.location}</strong>.
+            </>
+          ) : (
+            /* Blank is allowed — the reference's Location field is optional — but a
+               camera nobody can place is a camera that cannot be found when a
+               footage request needs what it saw, so the gap is said out loud. */
+            <span className="text-ink-600">
+              No location recorded, so this camera will not be found by anyone looking for what
+              covers a particular place.
+            </span>
+          )}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
           <CameraStatusBadge status={camera.status} />
           <CameraHealthBadges health={health} />
           {health.recording === 'recording' && <RecordingBadge recording="recording" />}
         </div>
+        {camera.defects.length > 0 && (
+          <p className="mt-2 text-xs text-ink-600">
+            {/* Said out loud rather than left blank, exactly as the reference's
+                inventory row did: an undated defect is counted everywhere and can
+                be placed in no month, so every report built on it is silently
+                incomplete. */}
+            {camera.defectReportedOn
+              ? `Reported ${camera.defectReportedOn}`
+              : 'Date not recorded'}
+          </p>
+        )}
         <div className="mt-3">
           <CheckDueClock state={due} />
         </div>
         <p className="clay-inset mt-4 flex items-start gap-2.5 p-3.5 text-xs text-ink-600">
           <HardDrive size={15} className="mt-0.5 shrink-0 text-ink-500" aria-hidden />
           <span>
-            Records to <span className="font-mono">{camera.recorderId || 'nothing recorded'}</span>
+            Records to <span className="font-mono">{camera.dvrId || 'nothing recorded'}</span>
             {camera.channel ? ` on ${camera.channel}` : ''}; footage kept for {camera.retentionDays}{' '}
             days; checked every {camera.checkIntervalDays} days. Judged against {today}, the current
             date in this site’s timezone{site ? ` (${site.timeZone})` : ''}.
@@ -219,9 +248,9 @@ export default async function CameraDetailPage({
         <section className="mt-10">
           <SectionHeading icon={ClipboardCheck}>Record a check</SectionHeading>
           <p className="mb-3 mt-1 text-sm text-ink-600">
-            What happens next depends on what you found: anything wrong raises a fault, and a clean
-            check puts the camera back into service. The observation is what proves a repair, so
-            there is no separate button for it.
+            A check is a complete statement about the camera: what you record here replaces
+            whatever was standing against it, so a check with nothing ticked clears the faults and
+            the date they were reported.
           </p>
           <HealthCheckForm
             action={recordHealthCheckAction.bind(null, camera.name)}
@@ -233,17 +262,22 @@ export default async function CameraDetailPage({
         </section>
       )}
 
-      {editable && transitions.length > 0 && (
+      {canRaiseDefects && (
         <section className="mt-10">
-          <SectionHeading icon={Wrench}>Repair cycle</SectionHeading>
+          <SectionHeading icon={TriangleAlert}>Faults standing now</SectionHeading>
           <p className="mb-3 mt-1 text-sm text-ink-600">
-            Currently “{CAMERA_STATUS_LABELS[camera.status] ?? camera.status}”. A camera comes back
-            to where it started — this is for the steps a check cannot record, like sending a unit
-            away.
+            {/* Kept separate from the check for the reference's reason: a fault a
+                contractor cleared between rounds has to be clearable without
+                somebody claiming they walked out to the camera. */}
+            For a correction between rounds — a fault someone fixed, or a date entered wrongly.
+            Recording a check is the better route when you have actually looked at the camera.
           </p>
-          <CameraStatusForm
-            action={setCameraStatusAction.bind(null, camera.name)}
-            transitions={transitions}
+          <CameraDefectsForm
+            action={setCameraDefectsAction.bind(null, camera.name)}
+            options={defectOptions}
+            current={camera.defects}
+            currentReportedOn={camera.defectReportedOn}
+            today={today}
           />
         </section>
       )}
@@ -284,9 +318,9 @@ export default async function CameraDetailPage({
                   </span>
                 </div>
                 <p className="mt-1.5 text-ink-600">
-                  {entry.reportedStatus === 'offline'
+                  {entry.status === 'offline'
                     ? 'Found dark'
-                    : entry.reportedStatus === 'online'
+                    : entry.status === 'online'
                       ? 'Found streaming'
                       : 'Streaming not established'}
                   {' · '}
@@ -301,9 +335,6 @@ export default async function CameraDetailPage({
                     {entry.defects.map((code) => (
                       <li key={code} className="text-xs text-ink-700">
                         {cameraDefectDefinition(code)?.label ?? code}
-                        {/* Only shown for a fault still standing, because that is the
-                            only case where "open since" is a true statement. */}
-                        {openSinceLabel(camera, code, entry.id)}
                       </li>
                     ))}
                   </ul>
@@ -322,44 +353,15 @@ export default async function CameraDetailPage({
 }
 
 /**
- * "Open since" — but only on the newest check, and only for a fault still standing.
+ * A note on what is NOT here any more.
  *
- * Repeating it on every historical entry would state something false: a fault that
- * was cleared and came back is not open since the first time it appeared.
+ * This file used to hold `statusOptions`, `TRANSITION_NOTES` and an `openSinceLabel`
+ * helper: a picker over a four-state repair cycle, prose explaining what each state
+ * meant, and a "open since" annotation walked back through the check log. None of
+ * that existed in the reference module. A camera reports online, offline or nothing
+ * at all; a fault's report date is stored on the camera as `defectReportedOn`, so
+ * there is nothing to walk back through.
  */
-function openSinceLabel(camera: Camera, code: string, checkId: string): string {
-  const newest = checksNewestFirst(camera)[0]
-  if (!newest || newest.id !== checkId) return ''
-  const since = defectOpenSince(camera, code)
-  return since && since !== newest.checkedOn ? ` — open since ${since}` : ''
-}
-
-/**
- * The status moves this caller may make.
- *
- * Built from the domain's own transition table, so the form cannot offer a change
- * the server would refuse. Decommissioning is filtered out for a caller without
- * `delete:cctv`: taking a camera off the register removes coverage of an area, which
- * is a wider decision than servicing one.
- */
-function statusOptions(current: CameraStatus, canDecommission: boolean): StatusTransition[] {
-  return CAMERA_STATUS_TRANSITIONS[current]
-    .filter((next) => next !== 'decommissioned' || canDecommission)
-    .map((next) => ({
-      value: next,
-      label: `Mark ${(CAMERA_STATUS_LABELS[next] ?? next).toLowerCase()}`,
-      note: TRANSITION_NOTES[next],
-    }))
-}
-
-const TRANSITION_NOTES: Readonly<Record<CameraStatus, string>> = {
-  in_service: 'Counts as coverage again from now on.',
-  fault_reported: 'Still on the wall and still recording, but flagged as faulty.',
-  under_repair:
-    'Not on the wall. This camera stops counting as coverage of the area it watches.',
-  decommissioned:
-    'Off the register for good. The check history stays, because it is what says whether an area was covered on a given date.',
-}
 
 /**
  * Stored values, keyed the way SchemaForm expects.

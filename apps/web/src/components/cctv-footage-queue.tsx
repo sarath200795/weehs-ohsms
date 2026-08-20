@@ -212,7 +212,10 @@ function RequestCard({
               <span className="font-mono">{request.cameraName}</span> · {request.purpose}
             </h3>
             <p className="mt-0.5 text-xs text-ink-600">
-              {request.coverageArea} · footage{' '}
+              {/* The camera's `location`, copied onto the request at creation. Named
+                  `cameraLocation` here because on a request it is a fact about
+                  another record, not about this one. */}
+              {request.cameraLocation || 'location not recorded'} · footage{' '}
               <span className="font-mono tabular-nums">{request.footageFrom}</span> to{' '}
               <span className="font-mono tabular-nums">{request.footageTo}</span>
               {request.timeWindowNote ? ` · ${request.timeWindowNote}` : ''}

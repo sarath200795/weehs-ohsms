@@ -1,21 +1,39 @@
     // ─────────────────────────────────────────────────────────────────────────
-    // Training: the course catalogue, delivered sessions, and per-person records.
+    // Training: the catalogue, classroom sittings, per-person certifications, the
+    // assignment campaigns that chase them, and the requests for a place.
     //
     // Owned by the training module. Defence in depth only — the real gate is
     // apps/web/src/server/training.ts.
     //
-    // ── Three collections, three different read postures ─────────────────────
+    // ── Five collections, four different read postures ───────────────────────
     //
     // A COURSE is a catalogue entry. Org-wide readable: anyone should be able to see
     // what training exists and how long it stays valid.
     //
-    // A SESSION is a delivery — date, trainer, attendance. Scoped, because it names
-    // who was and was not there.
+    // A SESSION is a sitting. Scoped when it runs at a site — it names a place and a
+    // time somebody is expected to be. An ONLINE session has NO SITE at all, and the
+    // rule below has to say so explicitly: `canReachRecord` with an empty siteId,
+    // region and entity matches no grant, so without the `mode == 'online'` branch
+    // every online sitting would be invisible to everyone except an org admin. That
+    // is the silent-denial shape this fragment is written to avoid — a rule that
+    // refuses rather than errors leaves no trace anywhere.
     //
     // A RECORD links a named person to a competency and an expiry date. Its identity
     // fields are sealed client-side, so a rule cannot read them; what a rule can do
-    // is stop the wrong people fetching the rows at all. Both apply — the encryption
-    // decides what the fields MEAN, this decides who gets the document.
+    // is stop the wrong people fetching the rows at all.
+    //
+    // An ASSIGNMENT and a REQUEST are about ONE person and belong to no site. They
+    // are read by their subject and by administrators, and nothing narrower would
+    // work: an assignment's whole purpose is that the person it names can see it.
+    //
+    // ── Status literals in this file are the module's stored values ──────────
+    //
+    // 'assigned' | 'completed' | 'cancelled' on an assignment, and
+    // 'pending' | 'approved' | 'declined' on a request, are compared here as
+    // literals. They are the values the write path stores, verbatim from the
+    // reference implementation — see packages/domain/src/schemas/training.ts. A rule
+    // testing a value a record never carries DENIES rather than errors, so these
+    // three pairs of files have to be changed together or not at all.
     // ─────────────────────────────────────────────────────────────────────────
 
     match /organizations/{orgId}/trainingCourses/{courseId} {
@@ -24,7 +42,11 @@
     }
 
     match /organizations/{orgId}/trainingSessions/{sessionId} {
+      // An online sitting has no place, so it is readable by the whole org: it is an
+      // invitation, and one nobody can see is not an invitation. An in-person sitting
+      // names a site and is scoped to it like every other placed record.
       allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && resource.data.mode == 'online')
         || (inOrg(orgId) && canReachRecord(orgId, resource.data.siteId,
                                           resource.data.region, resource.data.entity));
       allow write: if false;
@@ -34,13 +56,53 @@
       // The subject may always read their own record. Somebody must be able to check
       // whether their own certification has lapsed without asking an administrator,
       // and refusing that is how people end up working on an expired ticket.
+      //
+      // `employeeUid` is the FIELD THE WRITE PATH STAMPS. The clause it replaces read
+      // `resource.data.subjectUid`, which no write path ever wrote — so the self-read
+      // was dead against real data and the rules test passed only because its own
+      // fixture invented the field. That is precisely the failure this rebuild was
+      // asked to hunt: a rule that tests a value no record carries denies silently.
+      //
+      // A record saved with no site scope — which the reference's optional
+      // SiteScopePicker allows — reaches nobody through `canReachRecord`, so it is
+      // readable by an org admin and by its subject only. Stated because it is a
+      // narrowing, not a gap: the write path is the place to require a site if an org
+      // wants one.
       allow read: if isAdmin(orgId)
         || (inOrg(orgId) && (
              canReachRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
-             || resource.data.subjectUid == request.auth.uid
+             || resource.data.employeeUid == request.auth.uid
            ));
 
       // Server-only. A client-writable training record is a self-issued competency:
       // somebody could grant themselves the certification that permits the work.
+      allow write: if false;
+    }
+
+    match /organizations/{orgId}/trainingAssignments/{assignmentId} {
+      // The person the course was assigned to reads their own chase list; everyone
+      // else needs org-admin reach. There is no site on an assignment to scope by —
+      // a campaign targets a department, an entity or a region, none of which is a
+      // place — so the subject check is doing the real work here.
+      allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && resource.data.employeeUid == request.auth.uid);
+
+      // Server-only, and this one matters more than it looks. A client that could
+      // write `status: 'completed'` on its own assignment could clear a mandatory
+      // training obligation without ever opening the material. The completion has to
+      // come from the write path that also creates the certification record, in one
+      // batch, which is what apps/web/src/server/training.ts does.
+      allow write: if false;
+    }
+
+    match /organizations/{orgId}/trainingRequests/{requestId} {
+      // A learner reads their own requests — that is how they see "Requested" turn
+      // into "Place confirmed". An administrator deciding a sitting's queue reads
+      // them through the server, which is not subject to this rule.
+      allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && resource.data.employeeUid == request.auth.uid);
+
+      // Server-only. Client-writable requests would let somebody set their own status
+      // to 'approved' and walk into a session with a join link they were never given.
       allow write: if false;
     }

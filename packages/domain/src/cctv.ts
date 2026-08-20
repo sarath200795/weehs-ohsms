@@ -1,9 +1,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// CCTV management — the camera register, its health checks, and footage requests.
+// CCTV management — the camera register, its health, and footage requests.
 //
 // ── What is NOT in this file, and why ────────────────────────────────────────
 //
-// The capture forms are not here. Every field, its type, its options and its
+// The capture form is not here. Every field, its type, its options and its
 // conditional visibility live in schemas/cctv.ts and are rendered by SchemaForm
 // and validated by validateAgainstSchema. Writing per-field validators here would
 // give the platform two things that can disagree about what a valid camera is.
@@ -11,26 +11,39 @@
 // What IS here is everything a schema cannot express:
 //
 //   1. THE HEALTH CASCADE — why a camera is dark. Twelve cameras that went out
-//      together on one recorder are ONE fault, and reporting them as twelve is how
+//      together on one DVR are ONE fault, and reporting them as twelve is how
 //      twelve site visits get booked to fix one rack. This is the reference
 //      module's central insight and the reason this file is worth reading.
 //
-//   2. DUE STATE — computed from the last check and the camera's interval, never
-//      stored. A stored "compliant" flag needs a nightly job to stay true, and the
-//      morning it fails to run the whole estate reports as checked. Same reasoning
-//      as dueState in equipment.ts.
+//   2. THE DEFECT REGISTER — what a person saw on a monitor, and the day they saw
+//      it. Independent of connectivity: a camera can stream perfectly and be
+//      pointed at a wall.
 //
-//   3. FOOTAGE RETENTION — whether the footage a request asks for still exists.
+//   3. DUE STATE — computed from the last check and the camera's interval, never
+//      stored. A stored "compliant" flag needs a nightly job to stay true, and the
+//      morning it fails to run the whole estate reports as checked.
+//
+//   4. FOOTAGE RETENTION — whether the footage a request asks for still exists.
 //      Also computed, for the same reason, and it is the fact the entire request
 //      lifecycle turns on: an approval granted after the window has closed hands
 //      over nothing at all.
 //
-//   4. CROSS-FIELD COHERENCE — a footage window that starts before the camera was
-//      commissioned, a check dated in the future, a retention period that makes
-//      the request unanswerable on the day it is raised.
-//
 //   5. AUTHORITY — thin wrappers over can(), so a caller asks "may this principal
 //      do this here", never "what role is this".
+//
+// ── There is no camera lifecycle, and that is the point ──────────────────────
+//
+// An earlier version of this file carried a four-state lifecycle
+// (`in_service → fault_reported → under_repair → in_service`, plus
+// `decommissioned`) with its own transition table, its own refusal messages and
+// its own SLAs. None of it existed in the reference module, which says so in as
+// many words: it has no workflow or stage field on any device, and a camera
+// becomes healthy again the moment its defect list empties.
+//
+// It is gone. A camera now has exactly what the reference gave it: a REPORTED
+// status of online / offline / unknown, a list of observed defects, and the day
+// those defects were reported. Everything else — whether it is actually usable,
+// what to go and fix, whether a check is overdue — is derived and never stored.
 //
 // Nothing in this file reads a clock. Dates and instants are passed in, because
 // "today" at a national chain depends on the SITE's timezone (see Site.timeZone)
@@ -59,7 +72,7 @@ import {
   worstDueLevel,
   type DueLevel,
 } from './equipment'
-import { CAMERA_TYPES } from './schemas/cctv'
+import { CAMERA_STATUSES, CAMERA_TYPES, type CameraStatus } from './schemas/cctv'
 
 /** Collection under `organizations/{orgId}/`. Matches MODULES['cctv']. */
 export const CCTV_COLLECTION = 'cctvCameras'
@@ -84,16 +97,26 @@ export const CCTV_COLLECTION = 'cctvCameras'
  */
 export const CCTV_FOOTAGE_REQUEST_COLLECTION = 'cctvFootageRequests'
 
-// The module ids are re-exported from the schema file rather than declared again
-// here. Two constants for one string is how a `getSchema('cctv')` and a
-// `moduleId: 'cctvCameras'` end up in the same codebase, and the schema lookup then
-// silently returns null.
-export { CCTV_MODULE_ID, CCTV_FOOTAGE_REQUEST_MODULE_ID } from './schemas/cctv'
+// The module ids and the status vocabulary are re-exported from the schema file
+// rather than declared again here. Two constants for one string is how a
+// `getSchema('cctv')` and a `moduleId: 'cctvCameras'` end up in the same codebase
+// with the schema lookup silently returning null — and two copies of a status list
+// is how a rule tests a value no record ever carries.
+export {
+  CAMERA_STATUSES,
+  CAMERA_STATUS_LABELS,
+  CCTV_MODULE_ID,
+  CCTV_FOOTAGE_REQUEST_MODULE_ID,
+} from './schemas/cctv'
+export type { CameraStatus } from './schemas/cctv'
 
 export type CameraType = (typeof CAMERA_TYPES)[number]
 
 export const isCameraType = (value: unknown): value is CameraType =>
   typeof value === 'string' && (CAMERA_TYPES as readonly string[]).includes(value)
+
+export const isCameraStatus = (value: unknown): value is CameraStatus =>
+  typeof value === 'string' && (CAMERA_STATUSES as readonly string[]).includes(value)
 
 // ── Reported status ──────────────────────────────────────────────────────────
 //
@@ -101,30 +124,24 @@ export const isCameraType = (value: unknown): value is CameraType =>
 // working. The two are kept apart throughout this file, because folding them
 // together is what produces a dashboard that blames forty cameras for one switch.
 
-export const CAMERA_REPORTED_STATUSES = ['online', 'offline', 'unknown'] as const
-export type CameraReportedStatus = (typeof CAMERA_REPORTED_STATUSES)[number]
-
-export const CAMERA_REPORTED_STATUS_LABELS: Readonly<Record<CameraReportedStatus, string>> = {
-  online: 'Online',
-  offline: 'Offline',
-  // "Not reported" rather than "Unknown": nothing has checked, which is a
-  // different statement from "we checked and could not tell".
-  unknown: 'Not reported',
-}
-
 /**
  * Coerce whatever a person or an integration wrote into one of three values.
  *
- * The synonym list is taken from the reference, where monitoring exports and
- * hand-typed spreadsheets both landed in this field. Anything unrecognised
- * becomes `unknown` rather than being guessed at in either direction: reading
- * "degraded" as online would hide a fault, and reading it as offline would invent
- * one.
+ * The synonym table is the reference's, verbatim — its `normalizeStatus` for CSV
+ * import and its `norm` in the health pass, unioned, because the reference used
+ * two lists for one job and the shorter one was simply the one nobody had needed
+ * to extend yet. Monitoring exports and hand-typed spreadsheets both land in this
+ * field.
+ *
+ * Anything unrecognised becomes `unknown` rather than being guessed at in either
+ * direction: reading "degraded" as online would hide a fault, and reading it as
+ * offline would invent one. A BLANK value is also `unknown` — the reference's own
+ * rule, and the honest one: nobody has checked.
  */
-export function normaliseReportedStatus(value: unknown): CameraReportedStatus {
+export function normaliseCameraStatus(value: unknown): CameraStatus {
   const text = String(value ?? '').trim().toLowerCase()
-  if (text === 'online' || text === 'up' || text === 'active' || text === 'working') return 'online'
-  if (text === 'offline' || text === 'down' || text === 'inactive' || text === 'faulty') {
+  if (['online', 'up', 'active', 'working', 'ok', 'yes'].includes(text)) return 'online'
+  if (['offline', 'down', 'inactive', 'not working', 'faulty', 'no'].includes(text)) {
     return 'offline'
   }
   return 'unknown'
@@ -133,12 +150,12 @@ export function normaliseReportedStatus(value: unknown): CameraReportedStatus {
 /**
  * Unknown counts as WORKING.
  *
- * A camera that has never been checked in is not evidence of a fault, and
- * treating silence as failure would make the estate figure lurch every time
- * someone adds a row before the device is commissioned. Unknown is counted
- * separately in the roll-up so it cannot hide behind that decision.
+ * The reference's rule, kept for its reason: a camera that has never checked in is
+ * not evidence of a fault, and treating silence as failure would make the estate
+ * figure lurch every time someone adds a row before the device is commissioned.
+ * Unknown is counted separately in the roll-up so it cannot hide behind that.
  */
-const isDown = (status: CameraReportedStatus): boolean => status === 'offline'
+const isDown = (status: CameraStatus): boolean => status === 'offline'
 
 // ── Recording state ──────────────────────────────────────────────────────────
 
@@ -146,9 +163,10 @@ const isDown = (status: CameraReportedStatus): boolean => status === 'offline'
  * Whether this camera's stream is actually being written to disk.
  *
  * The reference carried this as a DVR-level defect (`recording_failure`, "Not
- * recording"). It is a per-camera fact here, because that is the granularity a
- * footage request depends on: a recorder that is writing 15 of its 16 channels is
- * fine by any DVR-level measure and useless for the one camera that matters.
+ * recording"). It is a per-camera fact here because there is no DVR register to
+ * hang it on, and because that is the granularity a footage request depends on: a
+ * recorder writing 15 of its 16 channels is fine by any DVR-level measure and
+ * useless for the one camera that matters.
  *
  * A camera that is ONLINE and NOT RECORDING is the worst case in this module and
  * is invisible in any online/offline count — which is exactly why it gets its own
@@ -163,147 +181,132 @@ export const CAMERA_RECORDING_LABELS: Readonly<Record<CameraRecordingState, stri
   unknown: 'Not confirmed',
 }
 
-// ── Camera lifecycle ────────────────────────────────────────────────────────
-
-/**
- * Camera service statuses. A CYCLE, not a pipeline — see the note in
- * schemas/cctv.ts for why that matters and why the shared stage control is not
- * used.
- *
- * `decommissioned` means out of service for good. It is NOT a delete: nothing in
- * this system is hard-deleted, and a decommissioned camera's check history is
- * exactly what someone asks for when they want to know whether an area was
- * covered on a given date.
- */
-export const CAMERA_STATUSES = [
-  'in_service',
-  'fault_reported',
-  'under_repair',
-  'decommissioned',
-] as const
-export type CameraStatus = (typeof CAMERA_STATUSES)[number]
-
-export const CAMERA_STATUS_LABELS: Readonly<Record<CameraStatus, string>> = {
-  in_service: 'In service',
-  fault_reported: 'Fault reported',
-  under_repair: 'Under repair',
-  decommissioned: 'Decommissioned',
-}
-
-/**
- * The statuses in which a camera is still expected to be watching something.
- *
- * `fault_reported` is deliberately included. A camera with a smeared lens is
- * still recording and still counts as coverage of a sort; a camera away for repair
- * is not there at all. Treating them the same would either overstate coverage or
- * understate it, and the difference is what someone answers "was the loading bay
- * covered on the 4th" with.
- */
-export const isCameraDeployed = (status: CameraStatus): boolean =>
-  status === 'in_service' || status === 'fault_reported'
-
-/**
- * Which status changes may be made by hand.
- *
- * An explicit table rather than a sequence, because this lifecycle is a cycle.
- * The moves BACK to `in_service` are here as well as being reachable by a clean
- * health check — a camera can be returned to service administratively when the
- * next scheduled check is weeks away.
- *
- * `decommissioned → in_service` is allowed: a unit sent for refurbishment and
- * remounted is an ordinary thing, and forcing a new record for it would split one
- * camera's check history across two documents.
- */
-export const CAMERA_STATUS_TRANSITIONS: Readonly<Record<CameraStatus, readonly CameraStatus[]>> = {
-  in_service: ['fault_reported', 'under_repair', 'decommissioned'],
-  fault_reported: ['under_repair', 'in_service', 'decommissioned'],
-  under_repair: ['in_service', 'fault_reported', 'decommissioned'],
-  decommissioned: ['in_service'],
-}
-
-export type CameraStatusRefusal = 'unknown_from' | 'unknown_to' | 'same_status' | 'not_allowed'
-
-export const CAMERA_STATUS_REFUSAL_MESSAGES: Readonly<Record<CameraStatusRefusal, string>> = {
-  unknown_from:
-    'This camera is in a status this version does not recognise, so no move from it can be ' +
-    'checked. An Admin needs to set it explicitly.',
-  unknown_to: 'That is not a status a camera can be in.',
-  same_status: 'The camera is already in that status.',
-  not_allowed:
-    'That move is not available from the camera’s current status. A camera comes back into ' +
-    'service either administratively or by passing a health check.',
-}
-
-/**
- * Why this status change is refused, or null if it is allowed.
- *
- * A reason rather than a boolean, for the same purpose as refuseTransition in
- * workflow.ts: "that is not a legal move" and "it is already there" need
- * different responses from whoever hit them.
- */
-export function refuseCameraStatusChange(from: string, to: string): CameraStatusRefusal | null {
-  if (!isCameraStatus(from)) return 'unknown_from'
-  if (!isCameraStatus(to)) return 'unknown_to'
-  if (from === to) return 'same_status'
-  return CAMERA_STATUS_TRANSITIONS[from].includes(to) ? null : 'not_allowed'
-}
-
-export const isCameraStatus = (value: unknown): value is CameraStatus =>
-  typeof value === 'string' && (CAMERA_STATUSES as readonly string[]).includes(value)
-
 // ── Observed defects ────────────────────────────────────────────────────────
 
 export interface CameraDefectDefinition {
   readonly code: string
   readonly label: string
   /**
+   * Derived from connectivity rather than seen by a person.
+   *
+   * Only `offline` is, and it is never hand-entered and never stored: the
+   * reference stripped it on every write so a camera could not be marked offline
+   * while it was happily streaming. It stays in the list because it is shown on
+   * the chips and in exports — it is a real thing to display, just not a real
+   * thing to record.
+   */
+  readonly derived: boolean
+  /**
    * Whether this fault stops the camera being useful as evidence.
    *
-   * Held as data next to the fault rather than as a switch statement in whichever
-   * caller happens to handle a check — the same reasoning as `triggersRefill` on
-   * an equipment defect. A blocked view and a slightly wrong angle both need
-   * fixing; only one of them means the footage is worthless.
+   * Not in the reference, which carried a display `tone` instead. Held as data
+   * next to the fault rather than as a switch statement in whichever caller
+   * happens to handle a check — the same reasoning as `triggersRefill` on an
+   * equipment defect. A blocked view and a slightly wrong angle both need fixing;
+   * only one of them means the footage is worthless.
    */
   readonly blindsCamera: boolean
 }
 
-/** The code for "something else", which requires a note. */
-export const OTHER_CAMERA_DEFECT_CODE = 'other'
-
 /**
- * Camera defects.
+ * Camera defects. The reference's CAMERA_DEFECTS, verbatim.
  *
- * The first three are the reference's entire list, and its list was short on
- * purpose: these are the things a person sees on a monitor, and they are
- * independent of connectivity — a camera can stream perfectly and be pointed at a
- * wall.
+ * Four entries, three of them pickable. The labels are the reference's own words,
+ * including "Angle not proper" — which reads oddly in British English and is
+ * reproduced anyway, because it is what the people using the reference see on
+ * their screens and a silent rewording would make two systems disagree about the
+ * name of the same fault.
  *
- * `offline` is deliberately NOT in this list even though the reference had it as a
- * DERIVED entry. It is computed from the reported status in `cameraHealth`, never
- * stored and never hand-entered, so that nothing can claim a streaming camera is
- * offline. The reference had to strip it on every write to hold that line; a check
- * log that cannot express it does not need stripping.
- *
- * `other` is added. The reference had no escape hatch on cameras, which means any
- * fault outside its three either went unrecorded or was filed as the nearest
- * wrong answer. It requires a note, for the same reason an equipment 'Other' does.
+ * An earlier version of this file added an `other` code with a mandatory note.
+ * That was an invention: the reference kept this list short on purpose, and an
+ * `other` bucket is where a fault vocabulary goes to stop being reportable. It has
+ * been removed, and the note field survives on its own for anything that needs
+ * describing.
  */
 export const CAMERA_DEFECTS: readonly CameraDefectDefinition[] = [
-  { code: 'blur', label: 'Blurred or dirty lens', blindsCamera: true },
-  { code: 'blocked', label: 'View blocked or obstructed', blindsCamera: true },
-  { code: 'angle', label: 'Pointing the wrong way', blindsCamera: false },
-  { code: OTHER_CAMERA_DEFECT_CODE, label: 'Other', blindsCamera: false },
+  { code: 'offline', label: 'Offline', derived: true, blindsCamera: true },
+  { code: 'blur', label: 'Blur', derived: false, blindsCamera: true },
+  { code: 'blocked', label: 'Blocked', derived: false, blindsCamera: true },
+  { code: 'angle', label: 'Angle not proper', derived: false, blindsCamera: false },
 ]
+
+/** The ones a person can raise by hand. The reference's REPORTABLE_CAMERA_DEFECTS. */
+export const REPORTABLE_CAMERA_DEFECTS: readonly CameraDefectDefinition[] =
+  CAMERA_DEFECTS.filter((d) => !d.derived)
 
 export const cameraDefectDefinition = (code: string): CameraDefectDefinition | null =>
   CAMERA_DEFECTS.find((d) => d.code === code) ?? null
 
+export const isReportableDefect = (code: string): boolean =>
+  REPORTABLE_CAMERA_DEFECTS.some((d) => d.code === code)
+
 /** Notes are capped so a pasted email cannot bloat the document. */
 export const CHECK_NOTE_MAX = 2000
 
+// ── When a defect was reported ──────────────────────────────────────────────
+//
+// The reference's defectDate.js, reproduced. Its header states the case better
+// than a paraphrase would: `updatedAt` cannot answer this, because it moves every
+// time anyone renames a camera or corrects an IP address — so a lens smeared in
+// March would read as reported in July, and every month chart built on it would be
+// wrong in a way nobody could see.
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+
+/**
+ * A stored report date, or '' for anything that is not a plain YYYY-MM-DD.
+ *
+ * Everything that is not a date becomes '' rather than throwing: records that
+ * predate this field have nothing in it at all, and they must survive a read, not
+ * break one.
+ */
+export const asReportedOn = (value: unknown): string => {
+  const text = String(value ?? '').trim()
+  return ISO_DATE.test(text) ? text : ''
+}
+
+/**
+ * The report date to carry after a camera's defect list is edited.
+ *
+ * Raising the first defect on a clean camera dates it to the day of the
+ * observation, because that is nearly always right and nobody would type it
+ * otherwise. Clearing the last one blanks it, so a date never outlives the fault
+ * it describes.
+ *
+ * Everything else keeps what is already there — including blank. Adding a second
+ * defect to a camera does not re-date the first, and a record that arrived without
+ * a date is left without one rather than being given today's: defects are
+ * routinely entered days after the walk-round that found them, and an invented
+ * date is indistinguishable from a recorded one once it is stored.
+ *
+ * `today` is a parameter, not a clock read. The reference defaulted it to
+ * `new Date()`; here the caller passes the day of the OBSERVATION, which is the
+ * reference's own stated intent ("the day the fault was found, not the day it was
+ * typed in") and is not the same day when a Friday round is entered on Monday.
+ */
+export function nextReportedOn(args: {
+  readonly before: readonly string[]
+  readonly after: readonly string[]
+  readonly current: string
+  readonly today: CalendarDate
+}): string {
+  if (args.after.length === 0) return ''
+  if (args.before.length === 0) return asReportedOn(args.today)
+  return asReportedOn(args.current)
+}
+
 // ── The stored records ──────────────────────────────────────────────────────
 
-/** One recorded physical check of a camera. Appended; never edited or removed. */
+/**
+ * One recorded physical check of a camera.
+ *
+ * Appended; never edited or removed. The reference had no check log at all — it
+ * stored only the camera's current defect list — so this whole structure is an
+ * addition, kept because "was the loading bay covered on the 4th" is a question
+ * only a history can answer. The reference's live `defects` and `defectReportedOn`
+ * are stored alongside it and remain the camera's current state, exactly as they
+ * were there.
+ */
 export interface CameraHealthCheck {
   /**
    * Required, and never an array index. A tracker using a position in an array as
@@ -311,22 +314,14 @@ export interface CameraHealthCheck {
    * header of action.ts for the bug that produced.
    */
   readonly id: string
-  /**
-   * The day the camera was LOOKED AT, which is not the day this was typed in.
-   *
-   * The reference needed a separate `defectReportedOn` field for exactly this,
-   * because it stored only a current defect array and `updatedAt` moved every time
-   * anyone corrected an IP address — so a lens smeared in March read as reported in
-   * July. Here the date belongs to the observation itself, so it cannot drift and
-   * cannot outlive the fault it describes.
-   */
+  /** The day the camera was LOOKED AT, which is not the day this was typed in. */
   readonly checkedOn: CalendarDate
   readonly checkedBy: string
   /** When the record was written, as opposed to when the check happened. */
   readonly recordedAt: Instant
-  readonly reportedStatus: CameraReportedStatus
+  readonly status: CameraStatus
   readonly recording: CameraRecordingState
-  /** Codes from CAMERA_DEFECTS. Empty means the camera was found sound. */
+  /** Reportable codes from CAMERA_DEFECTS. Empty means the camera was found sound. */
   readonly defects: readonly string[]
   readonly note: string
 }
@@ -344,18 +339,36 @@ export interface Camera extends BaseDocument {
   readonly siteId: string
   readonly region: string
   readonly entity: string
+  /**
+   * The site's name, denormalised at write time.
+   *
+   * The reference denormalised it onto every device so exports and the health
+   * roll-up read without a join, and set it from the site picker rather than by
+   * hand. Same here, and it is never a capture field.
+   */
+  readonly siteName: string
 
   /** Also the document id — the label on the device is its natural key. */
   readonly name: string
   readonly cameraType: CameraType
+  /**
+   * The reference stores this and offers NO input for it: the add/edit modal's
+   * "Make / model" box writes only `model`, and `make` arrives solely through the
+   * CSV import. That import is not built here, so on this system the field is
+   * stored, readable, and has no capture path at all.
+   *
+   * It is kept rather than dropped so that a record imported from a reference
+   * estate lands intact. Recorded as a gap, not fixed here: splitting the label
+   * would be exactly the silent improvement the replication decision ruled out.
+   */
   readonly make: string | null
   readonly model: string | null
 
-  readonly locationDetail: string
-  /** What the camera can see. The field a footage request is matched against. */
-  readonly coverageArea: string
+  /** Free text: "where it points — the thing a guard would say". */
+  readonly location: string
 
-  readonly recorderId: string
+  /** The recorder this camera records to. Health cascades down this link. */
+  readonly dvrId: string
   readonly channel: string | null
   readonly ipAddress: string | null
   readonly retentionDays: number
@@ -363,11 +376,31 @@ export interface Camera extends BaseDocument {
   readonly commissionedOn: CalendarDate | null
   readonly notes: string | null
 
+  /** What the camera last said about itself. The module's ONLY status axis. */
   readonly status: CameraStatus
-  /** What the camera last said about itself. Moved only by a health check. */
-  readonly reportedStatus: CameraReportedStatus
+  /**
+   * When the status last moved.
+   *
+   * The reference wrote this from a separate `setStatus` path so a monitoring poll
+   * could not clobber hand-maintained inventory fields. There is no poll here yet,
+   * so it moves when a check or an edit changes the status — but the field exists
+   * because a status with no timestamp cannot be told from a stale one.
+   */
+  readonly statusAt: Instant | null
   readonly recording: CameraRecordingState
-  /** Append-only. The most recent entry is the camera's current observed state. */
+
+  /**
+   * Faults standing against the camera right now. Reportable codes only.
+   *
+   * Live state, the reference's way: the current list, not a derivation over a
+   * history. `offline` is never in here — it is derived from `status` in
+   * `cameraHealth`, so nothing can claim a streaming camera is offline.
+   */
+  readonly defects: readonly string[]
+  /** The day those defects were found. '' when there are none. */
+  readonly defectReportedOn: string
+
+  /** Append-only. Our addition; see CameraHealthCheck. */
   readonly checks: readonly CameraHealthCheck[]
 }
 
@@ -403,103 +436,174 @@ export function addDays(date: unknown, days: number): CalendarDate | null {
 
 // ── Health: why a camera is dark ────────────────────────────────────────────
 
-export const OFFLINE_CAUSES = ['self', 'recorder', 'none'] as const
+/**
+ * What to actually go and fix. The reference's CAUSE enum, verbatim.
+ *
+ * `self` means this camera is the problem. `dvr` and `meraki` mean it is a
+ * casualty of something upstream and must not be counted as its own fault — which
+ * is the distinction the whole module exists to make. `none` is a working device.
+ *
+ * An earlier version of this file collapsed `dvr` and `meraki` into one
+ * `recorder`, on the grounds that this system has no Meraki register to blame. It
+ * has been restored: the two send a technician to two different places — a rack in
+ * a cupboard and a switch in a comms room — and the evidence to tell them apart is
+ * available without the register (see presumedSiteOutages).
+ */
+export const OFFLINE_CAUSES = ['self', 'dvr', 'meraki', 'none'] as const
 export type OfflineCause = (typeof OFFLINE_CAUSES)[number]
 
+/** The reference's CAUSE_LABEL, verbatim — including the em-dash for `none`. */
 export const OFFLINE_CAUSE_LABELS: Readonly<Record<OfflineCause, string>> = {
-  self: 'Camera fault',
-  recorder: 'Recorder down',
+  self: 'Device fault',
+  dvr: 'DVR down',
+  meraki: 'Meraki down',
   none: '—',
 }
 
 /**
- * How many cameras must be dark together before the recorder is blamed instead.
+ * How many cameras must be dark together before something upstream is blamed.
  *
- * Two, and the number matters. With ONE dark camera on a recorder there is no way
- * to tell a failed camera from a failed recorder, and guessing "recorder" would
- * send a technician to the rack when the thing that is broken is on the wall. With
- * two or more going out together and none of that recorder's cameras still
- * answering, a single shared cause is overwhelmingly the better explanation than
- * two independent simultaneous failures.
+ * Two, and the number matters. With ONE dark camera on a DVR there is no way to
+ * tell a failed camera from a failed recorder, and guessing "recorder" would send
+ * a technician to the rack when the thing that is broken is on the wall. With two
+ * or more going out together and none of that recorder's cameras still answering,
+ * a single shared cause is overwhelmingly the better explanation than two
+ * independent simultaneous failures.
  */
-export const RECORDER_OUTAGE_MIN_CAMERAS = 2
+export const OUTAGE_MIN_CAMERAS = 2
 
 export interface RecorderOutage {
-  readonly recorderId: string
+  readonly dvrId: string
   readonly cameras: number
 }
 
+export interface SiteNetworkOutage {
+  readonly siteId: string
+  /** How many distinct recorders at the site went dark together. */
+  readonly dvrs: number
+  readonly cameras: number
+}
+
+/** Both inferences, computed once and passed down to the per-camera pass. */
+export interface PresumedOutages {
+  readonly dvrs: ReadonlySet<string>
+  readonly sites: ReadonlySet<string>
+}
+
+export const NO_PRESUMED_OUTAGES: PresumedOutages = { dvrs: new Set(), sites: new Set() }
+
+type OutageFacts = Pick<Camera, 'dvrId' | 'siteId' | 'status'>
+
 /**
- * Recorders that are presumed down, inferred from their cameras alone.
- *
- * ── The alternative that was rejected ────────────────────────────────────────
+ * ── The register the reference had, and this system does not ─────────────────
  *
  * The reference kept a second and third register — DVRs and Meraki switches, each
- * with its own reported status — and cascaded health down the chain. That is
- * strictly more information, and it was not built here for two reasons.
+ * with its own reported status — and cascaded health DOWN the chain: a dead switch
+ * darkens every DVR at its site, and a dead DVR darkens every camera on it. That
+ * is strictly more information than anything below can produce.
  *
- * The first is scope: two more registers means two more schemas, two more page
- * sets and two more rules blocks, for a module whose brief is a camera register,
- * health checks and footage requests.
+ * Those two registers are not built here, and that is a real gap rather than a
+ * design improvement. It is recorded as one. What follows infers the same two
+ * upstream causes from the cameras alone, which is the only evidence available:
  *
- * The second is the one that actually decided it. A cascade is only as truthful as
- * the register it cascades from, and the reference says so itself: a site with no
- * Meraki record "can never be shown as dark, and a network outage there reads as
- * every camera on site failing individually". A hand-maintained upstream register
- * that falls out of date makes the cascade silently WRONG, which is worse than
- * inferring — an inference is visibly a presumption and says so in the label.
+ *   · every camera on one DVR dark, two or more of them  → that DVR is down
+ *   · every camera at one SITE dark, across two or more
+ *     distinct DVRs                                       → the site network is down
  *
- * What is genuinely lost: this cannot distinguish "the recorder died" from "all
- * twelve of its cameras really did fail at once". For triage that distinction is
- * academic, because either way the first thing to go and look at is the recorder.
- * What it cannot do at all is notice a recorder that is down while its cameras
- * still report a stale `online` — so a monitoring integration writing camera
- * statuses stays necessary, and this is not a substitute for one.
+ * The second rule is what recovers the reference's `meraki` cause. Two separate
+ * recorders failing at the same moment at the same site is not two coincidences,
+ * it is the thing above both of them — which is exactly what a Meraki outage looks
+ * like from below.
+ *
+ * What is genuinely lost: this cannot distinguish "the DVR died" from "all twelve
+ * of its cameras really did fail at once", and it cannot notice a recorder that is
+ * down while its cameras still report a stale `online`. So a monitoring
+ * integration writing camera statuses stays necessary, and this is not a
+ * substitute for one.
  */
-export function presumedRecorderOutages(
-  cameras: readonly Pick<Camera, 'recorderId' | 'reportedStatus' | 'status'>[],
-): RecorderOutage[] {
-  const byRecorder = new Map<string, { total: number; offline: number }>()
+export function presumedSiteOutages(cameras: readonly OutageFacts[]): SiteNetworkOutage[] {
+  const bySite = new Map<string, { total: number; offline: number; dvrs: Set<string> }>()
 
   for (const camera of cameras) {
-    const recorderId = camera.recorderId.trim()
-    if (recorderId === '') continue
-    // A decommissioned camera is not evidence about anything. Leaving them in
-    // would let a recorder whose cameras were all removed read as a live outage
-    // for ever.
-    if (camera.status === 'decommissioned') continue
-
-    const entry = byRecorder.get(recorderId) ?? { total: 0, offline: 0 }
+    const siteId = camera.siteId.trim()
+    if (siteId === '') continue
+    const entry = bySite.get(siteId) ?? { total: 0, offline: 0, dvrs: new Set<string>() }
     entry.total += 1
-    if (isDown(camera.reportedStatus)) entry.offline += 1
-    byRecorder.set(recorderId, entry)
+    if (isDown(camera.status)) entry.offline += 1
+    const dvrId = camera.dvrId.trim()
+    if (dvrId !== '') entry.dvrs.add(dvrId)
+    bySite.set(siteId, entry)
+  }
+
+  const outages: SiteNetworkOutage[] = []
+  for (const [siteId, entry] of bySite) {
+    // Two distinct recorders, not two cameras. A site with one DVR that has gone
+    // dark IS one DVR outage, and calling it a network outage would send somebody
+    // to the wrong room.
+    if (entry.total >= OUTAGE_MIN_CAMERAS && entry.offline === entry.total && entry.dvrs.size >= 2) {
+      outages.push({ siteId, dvrs: entry.dvrs.size, cameras: entry.total })
+    }
+  }
+  return outages.sort((a, b) => b.cameras - a.cameras || a.siteId.localeCompare(b.siteId))
+}
+
+/**
+ * Recorders presumed down, excluding those under a site the network has darkened.
+ *
+ * The exclusion reproduces the reference's precedence exactly: a camera under a
+ * Meraki-darkened DVR reads "Meraki down", not "DVR down", because otherwise
+ * fixing the DVR becomes the recommended action for a DVR nobody has touched.
+ */
+export function presumedDvrOutages(cameras: readonly OutageFacts[]): RecorderOutage[] {
+  const darkSites = new Set(presumedSiteOutages(cameras).map((o) => o.siteId))
+  const byDvr = new Map<string, { total: number; offline: number }>()
+
+  for (const camera of cameras) {
+    const dvrId = camera.dvrId.trim()
+    if (dvrId === '') continue
+    if (darkSites.has(camera.siteId.trim())) continue
+
+    const entry = byDvr.get(dvrId) ?? { total: 0, offline: 0 }
+    entry.total += 1
+    if (isDown(camera.status)) entry.offline += 1
+    byDvr.set(dvrId, entry)
   }
 
   const outages: RecorderOutage[] = []
-  for (const [recorderId, entry] of byRecorder) {
-    if (entry.total >= RECORDER_OUTAGE_MIN_CAMERAS && entry.offline === entry.total) {
-      outages.push({ recorderId, cameras: entry.total })
+  for (const [dvrId, entry] of byDvr) {
+    if (entry.total >= OUTAGE_MIN_CAMERAS && entry.offline === entry.total) {
+      outages.push({ dvrId, cameras: entry.total })
     }
   }
   // Worst first, then by id for a stable order — without the tie-break the list
   // reorders between renders and reads as the data changing when it has not.
-  return outages.sort((a, b) => b.cameras - a.cameras || a.recorderId.localeCompare(b.recorderId))
+  return outages.sort((a, b) => b.cameras - a.cameras || a.dvrId.localeCompare(b.dvrId))
 }
 
-export const presumedOutageRecorderIds = (
-  cameras: readonly Pick<Camera, 'recorderId' | 'reportedStatus' | 'status'>[],
-): Set<string> => new Set(presumedRecorderOutages(cameras).map((o) => o.recorderId))
+export const presumedOutages = (cameras: readonly OutageFacts[]): PresumedOutages => ({
+  dvrs: new Set(presumedDvrOutages(cameras).map((o) => o.dvrId)),
+  sites: new Set(presumedSiteOutages(cameras).map((o) => o.siteId)),
+})
+
+/** The device a dark camera's fault actually belongs to. */
+export interface BlamedOn {
+  readonly kind: 'dvr' | 'meraki'
+  /** The DVR's id, or the site whose network is presumed down. */
+  readonly id: string
+}
 
 export interface CameraHealth {
   readonly name: string
-  readonly reported: CameraReportedStatus
-  /** Whether it is actually usable, once the recorder is accounted for. */
-  readonly effective: CameraReportedStatus
+  readonly reported: CameraStatus
+  /** Whether it is actually usable, once the DVR and the site network are counted. */
+  readonly effective: CameraStatus
   readonly cause: OfflineCause
-  /** The recorder to go and look at, when that is what is to blame. */
-  readonly blamedRecorderId: string | null
-  /** Faults a person saw, from the most recent check. Never includes `offline`. */
+  /** The device to go and look at, when that is not this camera. */
+  readonly blamedOn: BlamedOn | null
+  /** Faults a person saw. Never includes `offline`. */
   readonly observedDefects: readonly string[]
+  /** Everything shown on the chips, INCLUDING the derived `offline`. */
+  readonly defects: readonly string[]
   readonly recording: CameraRecordingState
   /** Streaming. */
   readonly working: boolean
@@ -507,26 +611,33 @@ export interface CameraHealth {
   readonly healthy: boolean
   /** Usable as evidence: streaming, recording, and not blinded. */
   readonly evidential: boolean
-  /** No recorder recorded against it — a data fault, not a device fault. */
+  /**
+   * No DVR recorded against it — a data fault, not a device fault.
+   *
+   * The reference meant something narrower and stricter by this word: a camera
+   * whose `dvrId` was SET but did not resolve to a row in its DVR register. A
+   * camera with no dvrId at all was not an orphan there, because its picker made
+   * that state hard to reach.
+   *
+   * With no DVR register here, "points at a DVR that does not exist" is not a
+   * question that can be asked, so the flag carries the nearest fact that can be:
+   * no recorder recorded at all. Both mean the same thing operationally — this
+   * camera is outside the cascade, so a whole rack going dark would read as N
+   * separate camera failures.
+   */
   readonly orphan: boolean
 }
 
 /**
  * The defects standing against a camera right now.
  *
- * The most recent check supersedes every earlier one: each check is a complete
- * observation of the camera, so the latest one IS the current state. This is what
- * removes the reference's `nextReportedOn` rules entirely — there is no stored
- * defect array to re-date, so a date can neither outlive its fault nor be
- * silently rewritten when a second fault is added.
+ * `offline` is filtered out on the way in as well as on the way out. It can never
+ * be stored, but a record imported from the reference's own schema would carry it,
+ * and a streaming camera permanently flagged offline is the exact failure the
+ * reference guarded against on every write.
  */
-export function openCameraDefects(camera: Pick<Camera, 'checks'>): readonly string[] {
-  const latest = latestCheck(camera)
-  if (!latest) return []
-  // `offline` can never be stored, but filtering is kept as a floor: a record
-  // imported from the reference's schema would carry it, and a streaming camera
-  // permanently flagged offline is the exact failure the reference guarded against.
-  return latest.defects.filter((code) => code !== '' && code !== 'offline')
+export function openCameraDefects(camera: Pick<Camera, 'defects'>): readonly string[] {
+  return camera.defects.filter((code) => code !== '' && code !== 'offline')
 }
 
 /**
@@ -548,59 +659,46 @@ export const latestCheck = (camera: Pick<Camera, 'checks'>): CameraHealthCheck |
   checksNewestFirst(camera)[0] ?? null
 
 /**
- * When a defect currently standing against a camera was FIRST seen.
- *
- * Walks back through consecutive checks while the code is still present, so a
- * fault carried across four checks is dated to the first of them and a fault that
- * was fixed and came back is dated to its return. That reproduces the two rules
- * the reference expressed procedurally — adding a second defect does not re-date
- * the first, and clearing the last one drops the date — from the data rather than
- * from a function that has to be called at the right moment.
- *
- * Returns null when the code is not currently open, which is a different answer
- * from "open since we don't know when" and must not be collapsed into it.
- */
-export function defectOpenSince(camera: Pick<Camera, 'checks'>, code: string): CalendarDate | null {
-  const history = checksNewestFirst(camera)
-  let since: CalendarDate | null = null
-
-  for (const check of history) {
-    if (!check.defects.includes(code)) break
-    since = check.checkedOn
-  }
-
-  return since
-}
-
-/**
- * One camera's health, given which recorders are presumed down.
+ * One camera's health, given what is presumed down above it.
  *
  * ── Precedence, and where it differs from the reference ──────────────────────
  *
- * The reference blamed the camera itself whenever the camera reported offline,
- * even under a dead DVR, because it had the DVR's own status as independent
- * evidence. Here the outage is INFERRED from the cameras, so that rule would
- * defeat the inference entirely: every camera in a wholly-dark group reports
+ * The reference ran nearest-first and blamed the camera itself whenever the camera
+ * reported offline, even under a dead DVR, because it had the DVR's own status as
+ * independent evidence. Here the outage is INFERRED from the cameras, so that rule
+ * would defeat the inference entirely: every camera in a wholly-dark group reports
  * offline, so every one of them would be its own fault and the group would never
  * be recognised as one.
  *
- * So the order is reversed for exactly the case the inference covers: a dark
- * camera whose recorder's entire set is dark is attributed to the recorder; a dark
- * camera with working siblings is its own fault. That is the same conclusion the
- * reference reached, from the only evidence available here.
+ * So the order is reversed for exactly the case the inference covers — a dark
+ * camera whose whole group is dark is attributed upstream; a dark camera with
+ * working siblings is its own fault. Between the two upstream causes the
+ * reference's own precedence is kept intact: the site network outranks the DVR, so
+ * a camera under a network-darkened DVR reads "Meraki down".
  */
 export function cameraHealth(
-  camera: Pick<
-    Camera,
-    'name' | 'recorderId' | 'reportedStatus' | 'recording' | 'status' | 'checks'
-  >,
-  outagedRecorders: ReadonlySet<string> = new Set(),
+  camera: Pick<Camera, 'name' | 'dvrId' | 'siteId' | 'status' | 'recording' | 'defects'>,
+  outages: PresumedOutages = NO_PRESUMED_OUTAGES,
 ): CameraHealth {
-  const reported = camera.reportedStatus
-  const recorderId = camera.recorderId.trim()
-  const orphan = recorderId === ''
+  const reported = camera.status
+  const dvrId = camera.dvrId.trim()
+  const siteId = camera.siteId.trim()
+  const orphan = dvrId === ''
   const down = isDown(reported)
-  const blamedRecorder = down && !orphan && outagedRecorders.has(recorderId)
+
+  let cause: OfflineCause = 'none'
+  let blamedOn: BlamedOn | null = null
+  if (down) {
+    if (siteId !== '' && outages.sites.has(siteId)) {
+      cause = 'meraki'
+      blamedOn = { kind: 'meraki', id: siteId }
+    } else if (!orphan && outages.dvrs.has(dvrId)) {
+      cause = 'dvr'
+      blamedOn = { kind: 'dvr', id: dvrId }
+    } else {
+      cause = 'self'
+    }
+  }
 
   const observedDefects = openCameraDefects(camera)
   const blinded = observedDefects.some((code) => cameraDefectDefinition(code)?.blindsCamera === true)
@@ -610,9 +708,12 @@ export function cameraHealth(
     name: camera.name,
     reported,
     effective: down ? 'offline' : reported,
-    cause: down ? (blamedRecorder ? 'recorder' : 'self') : 'none',
-    blamedRecorderId: blamedRecorder ? recorderId : null,
+    cause,
+    blamedOn,
     observedDefects,
+    // The derived entry, prepended exactly as the reference did it — computed
+    // here, never stored, so nothing can claim a streaming camera is offline.
+    defects: down ? ['offline', ...observedDefects] : observedDefects,
     recording: camera.recording,
     working,
     // A blurred camera is online but not healthy. Both facts matter and neither
@@ -627,18 +728,14 @@ export function cameraHealth(
   }
 }
 
-/** Health for a whole list, with the recorder inference computed once. */
+/** Health for a whole list, with the outage inference computed once. */
 export function cameraHealthList(
   cameras: readonly Parameters<typeof cameraHealth>[0][],
 ): CameraHealth[] {
-  const outaged = presumedOutageRecorderIds(
-    cameras.map((c) => ({
-      recorderId: c.recorderId,
-      reportedStatus: c.reportedStatus,
-      status: c.status,
-    })),
+  const outages = presumedOutages(
+    cameras.map((c) => ({ dvrId: c.dvrId, siteId: c.siteId, status: c.status })),
   )
-  return cameras.map((camera) => cameraHealth(camera, outaged))
+  return cameras.map((camera) => cameraHealth(camera, outages))
 }
 
 // ── Estate roll-up ──────────────────────────────────────────────────────────
@@ -646,14 +743,16 @@ export function cameraHealthList(
 /**
  * Health bands over the percentage of cameras actually streaming.
  *
- * Thresholds carried over from the reference verbatim. They are a judgement, not a
- * derivation, and they belong in one place — the reference's own dashboard
- * hardcoded 95 and 80 a second time and so had two definitions of "healthy" that
- * nothing kept in step.
+ * Thresholds AND labels carried over from the reference verbatim, including
+ * "Attention" — an earlier version of this file wrote it as "Needs attention",
+ * which is better English and is not what the reference says. They are a
+ * judgement, not a derivation, and they belong in one place: the reference's own
+ * dashboard hardcoded 95 and 80 a second time and so had two definitions of
+ * "healthy" that nothing kept in step.
  */
 export const CCTV_HEALTH_BANDS = [
   { key: 'good', label: 'Healthy', min: 95 },
-  { key: 'fair', label: 'Needs attention', min: 80 },
+  { key: 'fair', label: 'Attention', min: 80 },
   { key: 'poor', label: 'Degraded', min: 50 },
   { key: 'critical', label: 'Critical', min: 0 },
 ] as const
@@ -704,12 +803,14 @@ export interface CameraEstateSummary {
   readonly uptime: number
   readonly band: CctvHealthBand
   /**
-   * Distinct recorders presumed down.
+   * Distinct DVRs presumed down.
    *
    * The number the module exists to produce. Twelve dark cameras across one
    * recorder is one job, and this is the count that says so.
    */
   readonly recorderOutages: number
+  /** Sites whose whole network is presumed down. Counted from the causes. */
+  readonly siteOutages: number
 }
 
 export function cameraEstateSummary(
@@ -727,8 +828,9 @@ export function cameraEstateSummary(
     unknown: healths.filter((c) => c.reported === 'unknown').length,
     byCause: {
       self: healths.filter((c) => !c.working && c.cause === 'self').length,
-      recorder: healths.filter((c) => !c.working && c.cause === 'recorder').length,
-      // Counted for completeness so the three add up to `offline` and a caller
+      dvr: healths.filter((c) => !c.working && c.cause === 'dvr').length,
+      meraki: healths.filter((c) => !c.working && c.cause === 'meraki').length,
+      // Counted for completeness so the four add up to `offline` and a caller
       // rendering the breakdown cannot silently lose a row.
       none: healths.filter((c) => !c.working && c.cause === 'none').length,
     },
@@ -740,6 +842,15 @@ export function cameraEstateSummary(
     uptime,
     band: cctvHealthBand(uptime),
     recorderOutages: outages.length,
+    // Derived from the healths rather than taken as a second argument, so a caller
+    // that only has the health list still gets the right number — and so the
+    // signature analytics.ts calls stays exactly as it was.
+    siteOutages: new Set(
+      healths
+        .filter((c) => c.cause === 'meraki')
+        .map((c) => c.blamedOn?.id ?? '')
+        .filter((id) => id !== ''),
+    ).size,
   }
 }
 
@@ -870,7 +981,7 @@ export type { DueLevel as CheckDueLevel }
 /** What a checker submits. */
 export interface HealthCheckInput {
   readonly checkedOn: string
-  readonly reportedStatus: string
+  readonly status: string
   readonly recording: string
   readonly defects: readonly string[]
   readonly note: string
@@ -878,6 +989,68 @@ export interface HealthCheckInput {
 
 const blank = (value: unknown): boolean =>
   value === undefined || value === null || (typeof value === 'string' && value.trim() === '')
+
+/**
+ * The defect codes and the report date, checked on their own.
+ *
+ * Shared by the check form and by the standalone defects editor, which is the
+ * reference's separate "Defects — {device}" modal. Both write the same two fields,
+ * so both have to be held to the same rules or the two paths disagree about what
+ * a valid defect report is.
+ */
+function validateDefectFields(
+  codes: readonly string[],
+  reportedOn: unknown,
+  today: CalendarDate,
+): FieldError[] {
+  const errors: FieldError[] = []
+
+  for (const code of codes) {
+    const definition = cameraDefectDefinition(code)
+    if (!definition) {
+      errors.push({
+        field: 'defects',
+        message:
+          `"${String(code)}" is not a camera defect. Choose from: ` +
+          `${REPORTABLE_CAMERA_DEFECTS.map((d) => d.label).join(', ')}.`,
+      })
+      continue
+    }
+    // The reference stripped `offline` silently on every write. It is refused here
+    // instead: silently discarding a submitted value leaves the caller believing
+    // it was stored, and "Offline" is precisely the code somebody would try to
+    // tick to explain a dark camera.
+    if (definition.derived) {
+      errors.push({
+        field: 'defects',
+        message:
+          `"${definition.label}" is worked out from the reported status, not ticked. Set the ` +
+          `camera's status instead — otherwise a streaming camera could be flagged offline for ever.`,
+      })
+    }
+  }
+
+  // A duplicated code would be counted twice by anything that lengths the list.
+  if (new Set(codes).size !== codes.length) {
+    errors.push({ field: 'defects', message: 'The same defect is listed more than once' })
+  }
+
+  if (!blank(reportedOn)) {
+    const text = String(reportedOn).trim()
+    if (!isCalendarDate(text)) {
+      errors.push({
+        field: 'defectReportedOn',
+        message: 'The report date must be a date, as YYYY-MM-DD',
+      })
+    } else if (text > today) {
+      // The reference's own message, kept word for word: a defect in a month
+      // nobody has reached yet is a defect no report would find.
+      errors.push({ field: 'defectReportedOn', message: 'A defect cannot be reported in the future' })
+    }
+  }
+
+  return errors
+}
 
 /**
  * Is this check usable?
@@ -889,23 +1062,11 @@ const blank = (value: unknown): boolean =>
  * standing in front of the camera making.
  */
 export function validateHealthCheck(
-  camera: Pick<Camera, 'status' | 'commissionedOn'>,
+  camera: Pick<Camera, 'commissionedOn'>,
   input: Partial<HealthCheckInput>,
   today: CalendarDate,
 ): FieldError[] {
   const errors: FieldError[] = []
-
-  // A check against a decommissioned camera is almost always a check logged
-  // against the wrong name. Accepting it would quietly resurrect a camera that is
-  // off the wall.
-  if (camera.status === 'decommissioned') {
-    errors.push({
-      field: 'status',
-      message:
-        'This camera is decommissioned, so a check cannot be recorded against it. Put it back ' +
-        'in service first, or check you have the right camera.',
-    })
-  }
 
   if (blank(input.checkedOn)) {
     errors.push({ field: 'checkedOn', message: 'Say which day you checked the camera' })
@@ -932,13 +1093,10 @@ export function validateHealthCheck(
     }
   }
 
-  if (
-    !blank(input.reportedStatus) &&
-    !(CAMERA_REPORTED_STATUSES as readonly string[]).includes(String(input.reportedStatus))
-  ) {
+  if (!blank(input.status) && !isCameraStatus(String(input.status))) {
     errors.push({
-      field: 'reportedStatus',
-      message: `Status must be one of: ${CAMERA_REPORTED_STATUSES.join(', ')}`,
+      field: 'status',
+      message: `Status must be one of: ${CAMERA_STATUSES.join(', ')}`,
     })
   }
 
@@ -952,35 +1110,12 @@ export function validateHealthCheck(
     })
   }
 
-  const codes = Array.isArray(input.defects) ? input.defects : []
-  for (const code of codes) {
-    if (!cameraDefectDefinition(code)) {
-      errors.push({
-        field: 'defects',
-        message:
-          `"${String(code)}" is not a camera defect. Choose from: ` +
-          `${CAMERA_DEFECTS.map((d) => d.label).join(', ')}.`,
-      })
-    }
-  }
-
-  // A duplicated code would be counted twice by anything that lengths the list.
-  if (new Set(codes).size !== codes.length) {
-    errors.push({ field: 'defects', message: 'The same defect is listed more than once' })
-  }
+  const codes = Array.isArray(input.defects) ? input.defects.filter((c) => c !== '') : []
+  // The check date IS the report date for anything it raises, so it is what the
+  // future rule is measured against — nothing separate to validate here.
+  errors.push(...validateDefectFields(codes, null, today))
 
   const note = typeof input.note === 'string' ? input.note.trim() : ''
-  // A bare "Other" tells whoever picks this up nothing at all. It cannot be
-  // triaged, costed or actioned without walking back to the camera — which is the
-  // trip the check was supposed to save.
-  if (codes.includes(OTHER_CAMERA_DEFECT_CODE) && note === '') {
-    errors.push({
-      field: 'note',
-      message:
-        'Describe what you saw. "Other" on its own cannot be actioned — whoever picks this up ' +
-        'has no way to know what is wrong with the camera.',
-    })
-  }
   if (note.length > CHECK_NOTE_MAX) {
     errors.push({
       field: 'note',
@@ -992,62 +1127,35 @@ export function validateHealthCheck(
 }
 
 /**
- * Where a check leaves the camera's status.
+ * What a check leaves on the camera.
  *
- * ── The routing rule ────────────────────────────────────────────────────────
- *
- *   found dark, or any observed defect → 'fault_reported'
- *   found sound                        → 'in_service'
- *   already 'under_repair' and faulty  → unchanged
- *   'decommissioned'                   → unchanged
- *
- * The interesting half is that a CLEAN check returns a camera to service, from
- * `fault_reported` and from `under_repair` alike. A repair is proved by somebody
- * looking at the camera, not by somebody clicking a button, so the observation is
- * the evidence and there is no separate "mark repaired" step to forget.
- *
- * A camera already away for repair that is checked and still faulty stays
- * `under_repair` rather than dropping back to `fault_reported` — the same
- * reasoning as an extinguisher already at the contractor: it must not reappear on
- * the list of things to send away.
- *
- * `unknown` reported status does not raise a fault. Silence is not evidence, and a
- * camera that has never answered would otherwise be filed as broken on the
- * strength of nothing.
- */
-export function statusAfterHealthCheck(
-  current: CameraStatus,
-  check: Pick<CameraHealthCheck, 'reportedStatus' | 'recording' | 'defects'>,
-): CameraStatus {
-  if (current === 'decommissioned') return current
-
-  const faulty =
-    isDown(check.reportedStatus) ||
-    check.recording === 'not_recording' ||
-    check.defects.filter((code) => code !== '').length > 0
-
-  if (!faulty) return 'in_service'
-  return current === 'under_repair' ? 'under_repair' : 'fault_reported'
-}
-
-/**
- * Build the check entry and the status it implies.
+ * A check is a COMPLETE observation, so its defect list replaces the stored one
+ * outright — which is how the reference behaved and is why it needed no rule for
+ * clearing a fault. There is no status routing here any more: the camera's status
+ * is what the checker reported it to be, full stop. The old
+ * `statusAfterHealthCheck` invented a `fault_reported` state to move it into, and
+ * that state does not exist.
  *
  * Pure: the id, the write instant and the actor are all supplied. Throws on a
  * defect code that does not exist rather than dropping it — a silently discarded
- * "view blocked" leaves a camera pointing at a skip and marked in service.
+ * "view blocked" leaves a camera pointing at a skip and marked sound.
  */
 export function applyHealthCheck(
-  camera: Pick<Camera, 'status'>,
+  camera: Pick<Camera, 'defects' | 'defectReportedOn'>,
   input: HealthCheckInput,
   by: string,
   now: number,
-): { readonly check: CameraHealthCheck; readonly status: CameraStatus } {
+): {
+  readonly check: CameraHealthCheck
+  readonly status: CameraStatus
+  readonly defects: readonly string[]
+  readonly defectReportedOn: string
+} {
   const defects = input.defects.filter((code) => code !== '')
   for (const code of defects) {
-    if (!cameraDefectDefinition(code)) {
-      throw new Error(`"${code}" is not a camera defect`)
-    }
+    const definition = cameraDefectDefinition(code)
+    if (!definition) throw new Error(`"${code}" is not a camera defect`)
+    if (definition.derived) throw new Error(`"${code}" is derived and cannot be recorded`)
   }
 
   const check: CameraHealthCheck = {
@@ -1055,7 +1163,7 @@ export function applyHealthCheck(
     checkedOn: input.checkedOn,
     checkedBy: by,
     recordedAt: new Date(now).toISOString(),
-    reportedStatus: normaliseReportedStatus(input.reportedStatus),
+    status: normaliseCameraStatus(input.status),
     recording: (CAMERA_RECORDING_STATES as readonly string[]).includes(input.recording)
       ? (input.recording as CameraRecordingState)
       : 'unknown',
@@ -1063,7 +1171,70 @@ export function applyHealthCheck(
     note: input.note.trim(),
   }
 
-  return { check, status: statusAfterHealthCheck(camera.status, check) }
+  return {
+    check,
+    status: check.status,
+    defects,
+    // Dated to the day of the OBSERVATION, not the day of the write. A Friday
+    // round typed up on Monday reports the Friday.
+    defectReportedOn: nextReportedOn({
+      before: openCameraDefects(camera),
+      after: defects,
+      current: camera.defectReportedOn,
+      today: check.checkedOn,
+    }),
+  }
+}
+
+// ── Raising and clearing defects by hand ────────────────────────────────────
+//
+// The reference's second modal, reproduced. It exists separately from the check
+// because the two are different acts: a check is a round somebody walked, and a
+// defect edit is a correction to what is currently standing against a device.
+
+export interface CameraDefectReportInput {
+  readonly defects: readonly string[]
+  /** '' clears the date. Absent means "work it out", per nextReportedOn. */
+  readonly defectReportedOn?: string | undefined
+}
+
+export function validateCameraDefectReport(
+  input: Partial<CameraDefectReportInput>,
+  today: CalendarDate,
+): FieldError[] {
+  const codes = Array.isArray(input.defects) ? input.defects.filter((c) => c !== '') : []
+  return validateDefectFields(codes, input.defectReportedOn ?? null, today)
+}
+
+/**
+ * The two fields to write after a defect edit.
+ *
+ * The submitted date wins when there is one, because the reference let a person
+ * correct it ("the day the fault was found, not the day it was typed in"). When
+ * there is none, nextReportedOn decides — and clearing every defect always clears
+ * the date with it, since there is nothing left for it to describe.
+ */
+export function applyCameraDefectReport(
+  camera: Pick<Camera, 'defects' | 'defectReportedOn'>,
+  input: CameraDefectReportInput,
+  today: CalendarDate,
+): Pick<Camera, 'defects' | 'defectReportedOn'> {
+  const before = openCameraDefects(camera)
+  const after: string[] = []
+  for (const code of input.defects) {
+    if (code === '' || !isReportableDefect(code) || after.includes(code)) continue
+    after.push(code)
+  }
+
+  if (after.length === 0) return { defects: [], defectReportedOn: '' }
+
+  const supplied = input.defectReportedOn
+  const defectReportedOn =
+    supplied === undefined
+      ? nextReportedOn({ before, after, current: camera.defectReportedOn, today })
+      : asReportedOn(supplied)
+
+  return { defects: after, defectReportedOn }
 }
 
 // ── Camera cross-field validation ───────────────────────────────────────────
@@ -1146,30 +1317,21 @@ export function validateCamera(input: Partial<CameraInput>): FieldError[] {
     }
   }
 
-  // Both location fields are required, and the reason is worth stating: the whole
-  // footage-request half of this module resolves "which camera saw it" against
-  // `coverageArea`, so a camera without one is a camera that can never be found
-  // when it matters, even though it is on the register.
-  if (blank(input.locationDetail)) {
-    errors.push({ field: 'locationDetail', message: 'Say where the camera is mounted' })
-  }
-  if (blank(input.coverageArea)) {
-    errors.push({
-      field: 'coverageArea',
-      message:
-        'Say what the camera covers. A footage request is matched against this, so a camera ' +
-        'without it cannot be found when someone needs what it saw.',
-    })
-  }
+  // `location` is NOT required, and that is the reference's call rather than an
+  // oversight here. It is the one field a footage request is resolved against, so
+  // leaving it blank makes a camera hard to find when it matters — which is why
+  // the reference put its own hint under the input instead of a red asterisk. The
+  // requirement is not added, because adding it would be an improvement made
+  // silently; it is written down as a gap instead.
 
   // A camera with no recorder cannot be part of the outage inference, so a whole
   // rack going dark would read as N independent camera faults.
-  if (blank(input.recorderId)) {
+  if (blank(input.dvrId)) {
     errors.push({
-      field: 'recorderId',
+      field: 'dvrId',
       message:
-        'Say which recorder this camera records to. Health is worked out down that chain — ' +
-        'without it, a recorder failure reads as every one of its cameras failing separately.',
+        'Say which DVR this camera records to. Health cascades down that link — without it, a ' +
+        'recorder failure reads as every one of its cameras failing separately.',
     })
   }
 
@@ -1202,17 +1364,7 @@ export function validateCamera(input: Partial<CameraInput>): FieldError[] {
   if (input.status !== undefined && !isCameraStatus(input.status)) {
     errors.push({
       field: 'status',
-      message: `Status must be one of: ${CAMERA_STATUSES.join(', ')}`,
-    })
-  }
-
-  if (
-    input.reportedStatus !== undefined &&
-    !(CAMERA_REPORTED_STATUSES as readonly string[]).includes(input.reportedStatus)
-  ) {
-    errors.push({
-      field: 'reportedStatus',
-      message: `Reported status must be one of: ${CAMERA_REPORTED_STATUSES.join(', ')}`,
+      message: `Reported status must be one of: ${CAMERA_STATUSES.join(', ')}`,
     })
   }
 
@@ -1220,6 +1372,11 @@ export function validateCamera(input: Partial<CameraInput>): FieldError[] {
 }
 
 // ── Footage requests ────────────────────────────────────────────────────────
+//
+// Everything from here down has NO counterpart in the reference module, which had
+// no footage request, no approval and no retention concept at all. It is kept in
+// full: a camera register with no disclosure log is a system that records who is
+// watched and not who was shown the recording.
 
 export const FOOTAGE_REQUEST_STATUSES = [
   'requested',
@@ -1290,8 +1447,8 @@ export interface FootageRequest extends BaseDocument {
 
   /** The camera this is about. Its document id, so it is a stable handle. */
   readonly cameraName: string
-  /** Copied at creation so a list needs no join to say where to look. */
-  readonly coverageArea: string
+  /** The camera's `location`, copied at creation so a list needs no join. */
+  readonly cameraLocation: string
   /** Retention in force when the footage was recorded. See above. */
   readonly retentionDays: number
 
@@ -1720,9 +1877,9 @@ export const isFootageRequestOpen = (status: FootageRequestStatus): boolean =>
 // deliberately no hasRole() in rbac.ts and this module adds no substitute.
 //
 // Worth stating for this module specifically: a Site Admin CAN create and edit
-// cameras and record checks at their own site — walking the round is the job. What
-// a Site Admin cannot do is take a camera off the register, because
-// `delete:cctv` is excluded from SITE_ADMIN_WRITABLE. An Employee holds
+// cameras, record checks and raise defects at their own site — walking the round
+// is the job. What a Site Admin cannot do is take a camera off the register,
+// because `delete:cctv` is excluded from SITE_ADMIN_WRITABLE. An Employee holds
 // `view:cctv` and nothing else, which means an Employee can see the register and
 // cannot raise a footage request.
 
@@ -1752,14 +1909,19 @@ export const canUpdateCamera = (
 export const canRecordHealthCheck = (principal: Principal, target: RecordTarget): boolean =>
   can(principal, 'edit:cctv', target)
 
+/** Raising or clearing a defect is likewise an edit. */
+export const canReportCameraDefects = (principal: Principal, target: RecordTarget): boolean =>
+  can(principal, 'edit:cctv', target)
+
 /**
- * Decommissioning a camera. Soft delete only — nothing here is ever hard-deleted.
+ * Taking a camera off the register. Soft delete only — nothing here is ever
+ * hard-deleted.
  *
  * `delete:cctv` is deliberately narrower than edit: a Site Admin holds create and
  * edit but not delete, so removing a camera from the register — and with it the
  * record of what was covered — is a decision for the wider-scoped admins.
  */
-export const canDecommissionCamera = (principal: Principal, target: RecordTarget): boolean =>
+export const canRemoveCamera = (principal: Principal, target: RecordTarget): boolean =>
   can(principal, 'delete:cctv', target)
 
 /** Raising a footage request is authoring a record about this site's cameras. */

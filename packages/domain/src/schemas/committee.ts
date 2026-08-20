@@ -15,10 +15,10 @@
 // Applied to a committee that gives a clean split:
 //
 //   PLAIN    the committee's name, type, remit, cadence and quorum numbers; a
-//            meeting's kind, date, time, venue, agenda and attendance. Every one of
-//            these is either a filter, a count, or something that has to be visible
-//            without a key — quorum in particular is judged server-side, and the
-//            server holds no keys at all.
+//            meeting's category, kind, date, time, venue, subject and attendance.
+//            Every one of these is either a filter, a count, or something that has to
+//            be visible without a key — quorum in particular is judged server-side,
+//            and the server holds no keys at all.
 //
 //   SEALED   `minutes` and `decisions`, under the GENERAL key class.
 //
@@ -26,17 +26,18 @@
 // grievance gets recorded by name, where somebody's performance is discussed, and
 // where a near-miss gets attributed. `decisions` is sealed for the same reason and
 // not because it is more sensitive: a decision reads as "X to be retrained by
-// month-end", which is the grievance again in one line. The agenda is deliberately
-// NOT sealed — it is circulated in advance to everyone invited, it is what the
-// register lists, and sealing a document that is already public would cost the list
-// its usefulness for nothing.
+// month-end", which is the grievance again in one line. The subject line is
+// deliberately NOT sealed — it is circulated in advance to everyone invited, it is
+// what the register lists, and sealing a document that is already public would cost
+// the list its usefulness for nothing. That is a knowing departure from the reference,
+// which seals it; the field's own comment below sets out the full argument.
 //
 // ── Encryption here is APPLIED, not merely declared ──────────────────────────
 //
 // A field marked encrypted whose write path stores plaintext is the worst available
 // outcome: a promise of protection that was never kept, with nothing anywhere to
 // reveal it. So the meeting form is a client component that seals before sending
-// (apps/web/src/components/committee-meeting-form.tsx) and posts JSON to an API
+// (apps/web/src/components/committee-meetings.tsx) and posts JSON to an API
 // route, exactly as the incident form does; the server validates with
 // validateSealedRecord and refuses a sensitive field that arrives unsealed. The
 // committee form has no sealed fields and therefore stays a plain server action.
@@ -48,10 +49,12 @@ import {
   COMMITTEE_TYPES,
   COMMITTEE_TYPE_DEFINITIONS,
   COMMITTEE_STATUSES,
+  MEETING_CADENCE_REQUIREMENTS,
   MEETING_FREQUENCIES,
   MEETING_KINDS,
   MEETING_MODULE_ID,
   MEETING_STATUSES,
+  MEETING_TYPES,
   STATUTORY_QUORUM,
 } from '../committee'
 
@@ -196,6 +199,22 @@ export const COMMITTEE_GRANULARITY: GranularityConfig = {
 // ── Meetings ─────────────────────────────────────────────────────────────────
 
 export const MEETING_FIELDS: readonly FieldDefinition[] = [
+  // The stored values are the labels, spaces and capitals included. That is the
+  // reference implementation's vocabulary reproduced verbatim, and the reason is in
+  // the header of committee.ts along with what it costs. Note what follows from it:
+  // an org admin who relabels one of these options in the schema editor changes what
+  // is STORED, and the compliance calendar keys off the stored value — so a relabelled
+  // option silently stops satisfying its statutory requirement. Every other select in
+  // this module stores a code precisely to avoid that; this one is the exception, on
+  // purpose.
+  f('type', 'Meeting Category', {
+    type: 'select',
+    required: true,
+    order: 5,
+    group: 'When',
+    options: [...MEETING_TYPES],
+    help: MEETING_CADENCE_REQUIREMENTS.map((r) => `${r.type} — ${r.label}`).join('; '),
+  }),
   f('kind', 'Kind of meeting', {
     type: 'select',
     required: true,
@@ -214,29 +233,42 @@ export const MEETING_FIELDS: readonly FieldDefinition[] = [
     help: '24-hour, as HH:MM.',
   }),
   f('venue', 'Where it was held', { order: 40, group: 'When' }),
-  // Plain, deliberately: the agenda is circulated in advance to everyone invited, and
-  // it is what the meeting list shows. Sealing a document that is already public would
-  // cost the list its usefulness and buy nothing.
-  f('agenda', 'Agenda', {
-    type: 'textarea',
+  // ── `subject`, and the one place this module knowingly departs from the reference ──
+  //
+  // Key, label, type, requiredness and the 200-character cap are the reference's
+  // exactly. What is NOT the reference's is the sensitivity: it seals `subject` under
+  // the GENERAL class and this keeps it plain.
+  //
+  // Stated rather than buried, because it is a real difference. The subject is the
+  // title on every register row, the tooltip on every calendar tile and the heading on
+  // the printed minutes; sealing it means the register renders as a column of
+  // ciphertext to anyone whose keys are locked, and the compliance calendar — which is
+  // computed server-side, where there are no keys at all — could no longer group
+  // meetings at all. The reference gets away with it because its list is assembled in
+  // the browser after decryption; ours is not. The confidential content of a meeting
+  // is the minutes and the decisions, and both of those ARE sealed.
+  f('subject', 'Subject / Primary Agenda', {
     required: true,
     order: 50,
     group: 'Business',
-    help: 'The points tabled. Circulated before the meeting, so this is not treated as confidential.',
+    validation: { maxLength: 200 },
+    help: 'The main topic of discussion, in one line. Circulated before the meeting, so this is not treated as confidential.',
   }),
-  f('preRequisites', 'Inputs and pre-requisites', {
+  f('preRequisites', 'Pre-Requisites / Inputs', {
     type: 'textarea',
     order: 60,
     group: 'Business',
-    help: 'What had to be prepared or reviewed beforehand — inspection reports, previous actions.',
+    validation: { maxLength: 5000 },
+    help: 'Reference materials, incident IDs or data inputs required for this meeting.',
   }),
   // Sealed. Minutes routinely name individuals, record grievances and attribute fault.
   // NOT required: a scheduled meeting has no minutes yet, and a required field would
   // make it impossible to put one in the diary.
-  f('minutes', 'Minutes of the discussion', {
+  f('minutes', 'Official Discussion Minutes', {
     type: 'textarea',
     order: 70,
     group: 'Business',
+    validation: { maxLength: 5000 },
     sensitivity: 'encrypted:general',
   }),
   f('decisions', 'Decisions and resolutions', {
@@ -267,9 +299,18 @@ export const MEETING_FIELDS: readonly FieldDefinition[] = [
  * minutes and formally closing them is a matter of the next meeting approving them,
  * which the cadence already governs.
  */
+/**
+ * `classifications` carries the meeting CATEGORIES, not the two kinds.
+ *
+ * `granularity.classifications` is read as "the categories this module has" by the
+ * schema editor and by anything that groups records, and the reference's categories are
+ * the six MEETING_TYPES — that is what its dashboard's "Meetings by Type" donut and its
+ * "All Categories" filter are built on. `kind` (regular / extraordinary) stays a field
+ * but is not the grouping axis.
+ */
 export const MEETING_GRANULARITY: GranularityConfig = {
   captureLevel: 'site',
-  classifications: [...MEETING_KINDS],
+  classifications: [...MEETING_TYPES],
   workflow: [...MEETING_STATUSES],
   slaDays: { held: 14 },
   numbering: { prefix: 'MOM', scope: 'site', reset: 'yearly' },

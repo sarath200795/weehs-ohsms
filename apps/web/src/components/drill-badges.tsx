@@ -2,6 +2,8 @@ import {
   DRILL_CADENCE_LABELS,
   DRILL_OUTCOME_LABELS,
   DRILL_SCHEDULE_LABELS,
+  DRILL_SCORE_FAIR,
+  DRILL_SCORE_GOOD,
   formatDuration,
   type DrillCadence,
   type DrillCadenceState,
@@ -12,8 +14,14 @@ import {
 } from '@weehs/domain'
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Badges for the three states a drill has: where it stands, whether it passed,
-// and whether the site has drilled recently enough.
+// Badges for what a drill record has to say: where it stands, whether the
+// measurements say it passed, what grade and score the site filed, and whether the
+// site has drilled recently enough.
+//
+// The filed grade and the derived one are rendered by DIFFERENT components on
+// purpose. They answer different questions and can contradict each other, and one
+// badge that showed whichever was available would hide exactly the case worth
+// looking at.
 //
 // ── Colour is never the only carrier of meaning ──────────────────────────────
 //
@@ -129,6 +137,71 @@ export function OutcomeBadge({ outcome }: { readonly outcome: DrillOutcomeReport
       {failures > 0 && ` · ${failures} of ${outcome.criteria.length}`}
     </Pill>
   )
+}
+
+/**
+ * The grade the site FILED, which is a different question from the one above.
+ *
+ * Two badges saying "Passed" and "Pass" beside each other would be noise, so this one
+ * is always prefixed "Filed as": the reader has to be able to tell at a glance which
+ * of the two answers they are looking at. Where they disagree — a drill filed as Pass
+ * whose measurements failed — the disagreement is the interesting part, and the
+ * `disagrees` flag lets the caller mark it without this component having to re-derive
+ * the comparison.
+ *
+ * A record with no filed grade renders nothing at all rather than a grey "unrecorded"
+ * pill: every planned drill is ungraded, and a badge on all of them would be a column
+ * of noise saying only that the drill has not happened yet — which the schedule badge
+ * beside it already says.
+ */
+export function FiledOutcomeBadge({
+  outcome,
+  disagrees = false,
+}: {
+  readonly outcome: string
+  readonly disagrees?: boolean | undefined
+}) {
+  if (outcome.trim() === '') return null
+  // Keyed on the literal stored strings, which are the reference's display labels.
+  // Anything an org has added to the select falls through to the neutral tone rather
+  // than crashing on a missing key — the same reason the rollup is keyed by string.
+  const tone: Tone =
+    outcome === 'Fail'
+      ? { color: 'var(--color-severity-critical)', filled: true }
+      : outcome === 'Pass with actions'
+        ? { color: 'var(--color-severity-medium)', filled: false }
+        : outcome === 'Pass'
+          ? { color: 'var(--color-severity-low)', filled: false }
+          : { color: 'var(--color-ink-muted)', filled: false }
+
+  return (
+    <Pill tone={tone}>
+      Filed as {outcome}
+      {disagrees && ' · disputed by the measurements'}
+    </Pill>
+  )
+}
+
+/**
+ * The protocol score, on the reference's own thresholds.
+ *
+ * 100 is the only green: a procedural checklist is a list of things that all had to
+ * happen, so "we did most of the protocol" is not a pass at anything. Amber from 70,
+ * red below — the reference's numbers, kept because they are what its dashboards and
+ * any imported history were graded against.
+ */
+export function ScoreBadge({ score }: { readonly score: number | null }) {
+  if (typeof score !== 'number' || !Number.isFinite(score)) {
+    return <span className="text-xs text-ink-600">not scored</span>
+  }
+  const tone: Tone =
+    score >= DRILL_SCORE_GOOD
+      ? { color: 'var(--color-severity-low)', filled: false }
+      : score >= DRILL_SCORE_FAIR
+        ? { color: 'var(--color-severity-medium)', filled: false }
+        : { color: 'var(--color-severity-critical)', filled: true }
+
+  return <Pill tone={tone}>{Math.round(score)}% of protocol</Pill>
 }
 
 /**
