@@ -1,0 +1,58 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // QR asset tags — the token → asset index.
+    //
+    // This fragment is owned by the QR feature. It governs ONE collection, and
+    // that collection is deliberately at the ROOT rather than under
+    // `organizations/{orgId}`.
+    //
+    // ── Why a root collection exists at all ──────────────────────────────────
+    //
+    // A scan arrives as a bare token and nothing else: no session, no tenant. So
+    // the lookup that DISCOVERS the tenant cannot itself be nested inside one.
+    // Encoding the org into the token was the alternative, and it breaks the
+    // requirement that makes the feature adoptable — an organisation arriving
+    // with labels already stuck on eight hundred extinguishers hands over an
+    // arbitrary printed code, which cannot be made to contain our org id.
+    //
+    // The document holds a pointer and nothing else: { orgId, serialNo,
+    // issuedAt, issuedBy }. No safety data leaves the tenant boundary; the asset
+    // itself is still read from organizations/{orgId}/equipment/{serialNo} and
+    // is still governed by 40-equipment.rules.
+    //
+    // ── Why there is no client read path ─────────────────────────────────────
+    //
+    // The scan page is server-rendered. It resolves the token with the Admin SDK
+    // and returns a hand-built projection — serial, kind, where in the building,
+    // in service or not, and the service clocks — never the document. So no
+    // browser needs to read this collection, and giving it one would be strictly
+    // worse than the alternative it replaces:
+    //
+    //   A read rule on a collection is also a LIST rule unless every query is
+    //   constrained, and a list over this collection returns every token in the
+    //   platform paired with the tenant and the serial it belongs to. That is the
+    //   whole estate of every customer in one query — precisely what the 100-bit
+    //   unguessable token exists to prevent. One anonymous scan of one label is a
+    //   deliberate, bounded disclosure; an enumerable index is not.
+    //
+    // ── Why it is written down rather than left to the default deny ──────────
+    //
+    // 99-footer.rules already denies everything unmatched, so functionally this
+    // block changes nothing. It is here so that the next person to need
+    // something from this collection reads the reason first and adds a
+    // constrained rule, instead of discovering an unexplained silence and
+    // "fixing" it with `allow read: if signedIn()`.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /qrTags/{token} {
+
+      // Server-side only, via the Admin SDK, which bypasses rules by design.
+      allow read: if false;
+
+      // Tags are minted and adopted in a transaction that also stamps the asset
+      // (see issueQrToken / adoptQrToken in apps/web/src/server/equipment.ts). A
+      // client write here could point an existing token at a different asset —
+      // relabelling somebody else's extinguisher without touching it — or claim
+      // a token an asset does not carry, so both writes and deletes are refused
+      // outright rather than guarded.
+      allow write: if false;
+    }

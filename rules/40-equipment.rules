@@ -1,0 +1,143 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Emergency equipment — extinguishers, AEDs and fire alarm devices.
+    //
+    // This fragment is owned by the equipment module. Other modules add their own
+    // NN-<module>.rules file rather than editing this one.
+    //
+    // ── What this is, and what it is not ─────────────────────────────────────
+    //
+    // Defence in depth. The real gate is apps/web/src/server/equipment.ts, which
+    // resolves the site register, runs the schema validator and the cross-field
+    // checks, and decides authority with can(). These rules are the coarse version
+    // of the same decisions, so that a direct client write cannot bypass that layer.
+    // Read each condition as "this could never be legitimate", not as the policy.
+    //
+    // ── Why a Site Admin may write here, unlike /sites ───────────────────────
+    //
+    // Running the fire cover at a site IS the site admin's job: they walk the round,
+    // they find the empty cylinder, they log it. The registry entry that DEFINES
+    // their site is a different matter — a site admin who could edit their own
+    // region or entity could change their own scope — which is why 20-org.rules
+    // refuses them there and this file does not. `canWriteRecord` encodes exactly
+    // that difference, and Employees are absent from it entirely: they read.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/equipment/{serialNo} {
+
+      // The three kinds are code, not configuration: the due-date fields, the
+      // defect catalogue and the list grouping are all keyed off this value, so a
+      // fourth kind arriving from a client would be a record nothing can compute a
+      // service state for. See EQUIPMENT_KINDS in packages/domain.
+      function isKnownKind(kind) {
+        return kind in ['Fire Extinguisher', 'AED', 'Fire Alarm Device'];
+      }
+
+      // The refill pipeline, plus out-of-service. See EQUIPMENT_STATUSES.
+      function isKnownStatus(status) {
+        return status in ['active', 'to_be_refilled', 'in_process_refilling', 'closed'];
+      }
+
+      function isValidAsset(data) {
+        return isKnownKind(data.kind)
+          && isKnownStatus(data.status)
+          && data.serialNo is string
+          && data.defects is list;
+      }
+
+      // The serial number IS the document id. A record whose stored serial differs
+      // from its id has two identities, and which one a report or an export
+      // believes becomes a coin toss.
+      function identityMatchesId(data, id) {
+        return data.serialNo == id;
+      }
+
+      // ── Why not immutablesUnchanged() ───────────────────────────────────────
+      //
+      // That shared helper also pins `siteId`, which is right for an incident — an
+      // event happened where it happened — and wrong for an extinguisher, which is
+      // a physical object that gets carried to another building. So the audit
+      // fields are pinned here and the site is allowed to change, guarded instead
+      // by requiring authority over BOTH placements on update.
+      function auditFieldsUnchanged() {
+        return request.resource.data.orgId == resource.data.orgId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.createdBy == resource.data.createdBy;
+      }
+
+      // The defect log is append-only. A history that can be shortened is not
+      // evidence of anything — an auditor asking "was this fault recurring" needs
+      // the earlier reports to still be there.
+      //
+      // Coarse on purpose: the rules language cannot compare list prefixes, so this
+      // checks that the log never SHRINKS. Per-entry immutability is enforced in
+      // the server layer, which is the only writer.
+      function defectsNotDiscarded() {
+        return request.resource.data.defects.size() >= resource.data.defects.size();
+      }
+
+      // Retirement must go through the soft-delete path and its narrower authority.
+      // Without this, a caller who may edit could stamp `deletedAt` alongside any
+      // other field change: `isSoftDeleteOnly` would be false, the edit branch
+      // would apply, and the delete gate would have been walked around.
+      function deletedAtUnchanged() {
+        return request.resource.data.deletedAt == resource.data.deletedAt;
+      }
+
+      allow read: if canReach(orgId, resource.data);
+
+      allow create: if canWriteRecord(
+                         orgId,
+                         request.resource.data.siteId,
+                         request.resource.data.region,
+                         request.resource.data.entity)
+                    && placementMatches(orgId, request.resource.data)
+                    && hasBaseFields(request.resource.data)
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidAsset(request.resource.data)
+                    && identityMatchesId(request.resource.data, serialNo)
+                    // Nothing arrives already retired.
+                    && request.resource.data.deletedAt == null;
+
+      // ── Both placements, before AND after ───────────────────────────────────
+      //
+      // Checking only the incoming placement lets a North Region Admin write
+      // `region: "North"` onto a South site's extinguisher and take the record into
+      // their own authority. Checking only the existing one is the mirror failure:
+      // they could push an asset out to another region, removing it from anyone
+      // else's oversight. So authority is required over the asset as it STANDS and
+      // as it WOULD BE — which means moving an asset across a region or entity
+      // boundary needs an Admin. Same reasoning as `allow update` in 20-org.rules
+      // and canUpdateEquipment in packages/domain.
+      //
+      // A soft delete is held to the DELETE authority instead: `canDeleteRecord`
+      // excludes site admins, because taking an asset off the register is a wider
+      // decision than servicing one. It mirrors delete:equipment in ROLE_PERMISSIONS.
+      // Written as two alternatives rather than a conditional expression: a plain
+      // edit needs write authority over both placements, a retirement needs delete
+      // authority over the one it has. An ordinary touch that changes neither
+      // `deletedAt` nor the placement satisfies the second alternative, so it is not
+      // dragged up to delete authority.
+      allow update: if ((isSoftDeleteOnly()
+                           && canDeleteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity))
+                        || (deletedAtUnchanged()
+                            && canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+                            && canWriteRecord(orgId, request.resource.data.siteId, request.resource.data.region, request.resource.data.entity)))
+                    && placementMatches(orgId, request.resource.data)
+                    && auditFieldsUnchanged()
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidAsset(request.resource.data)
+                    && identityMatchesId(request.resource.data, serialNo)
+                    && defectsNotDiscarded();
+
+      // Soft delete only, for everyone including an Admin. A retired
+      // extinguisher's defect history is exactly what an auditor asks for, so the
+      // record stays and `deletedAt` is stamped. `purge` runs server-side under a
+      // retention policy; no client can destroy a safety record.
+      allow delete: if false;
+
+      match /revisions/{revisionId} {
+        allow read: if canReach(orgId, resource.data);
+        // Revisions are written server-side so history cannot be authored.
+        allow write: if false;
+      }
+    }

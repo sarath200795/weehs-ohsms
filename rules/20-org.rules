@@ -1,0 +1,164 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Tenant-level collections: the org itself, membership, sites, schemas,
+    // keys and the audit trail.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId} {
+
+      // The org document. Readable by its members, writable only by Admin.
+      allow read: if inOrg(orgId);
+      allow write: if isAdmin(orgId);
+
+      // ── Membership and role grants ─────────────────────────────────────────
+      //
+      // NO client write path, by the same reasoning as /keys below.
+      //
+      // Assigning a role is the one write that changes what every other permission
+      // check decides, and the rule governing it is not expressible here: it
+      // depends on the granter's RANK relative to the role being granted, and on
+      // whether the assignment's scope falls inside a scope the granter holds —
+      // which for a site-scoped grant requires looking the site up to compare its
+      // region and entity. The rules language has no rank ordering and cannot
+      // perform that join without a get() per evaluation.
+      //
+      // Attempting it here would produce a rule that looks like the real policy
+      // and quietly differs from it. So membership is written server-side only,
+      // where refuseAssignment() in packages/domain is the single gate, and this
+      // rule refuses every client attempt outright.
+      //
+      // Read is scoped: a member may always read their own record (the app needs
+      // it to show who you are), and user-managing admins may read the directory.
+      match /members/{uid} {
+        allow read: if inOrg(orgId) && (
+          uid == request.auth.uid
+          || isAdmin(orgId)
+          || grants().hasAny(['region_admin:' + resource.data.scopeRegion])
+          || grants().hasAny(['entity_admin:' + resource.data.scopeEntity])
+        );
+        allow write: if false;
+      }
+
+      // ── Encryption keys ───────────────────────────────────────────────────
+      //
+      // No client write path, ever. Wrapped DEKs are written by the key-ceremony
+      // callable, which validates the recipient and the class. A client that
+      // could write here could wrap a medical key to itself and defeat the
+      // cryptographic half of the access model — the half that is supposed to
+      // hold even when a rule is accidentally widened.
+      //
+      // Read is allowed so a member can fetch the wraps addressed to them; the
+      // wraps are useless without their private key, which never leaves the
+      // browser.
+      match /keys/{keyId} {
+        allow read: if inOrg(orgId);
+        allow write: if false;
+      }
+
+      // ── Member public keys and sealed private keys ─────────────────────────
+      //
+      // Denied by default already, since no rule matched this path. Written out
+      // anyway: an absent rule and a deliberate refusal look identical from here,
+      // and the next person widening this file needs to know which this is.
+      //
+      // Writes go through /api/keys/publish so the server can refuse a SECOND
+      // publish. That refusal is the point. A member who could overwrite their own
+      // public key would orphan every wrap already made to the old one and lose
+      // access to everything granted so far — silently, since the new key is
+      // perfectly valid and simply opens nothing.
+      //
+      // Reads are server-side too. A member's sealed private key is useless without
+      // their passphrase, but there is no reason for one member to fetch another's,
+      // and a collection-wide read would hand an attacker every sealed key in the
+      // org to grind offline at leisure.
+      match /memberKeys/{uid} {
+        allow read, write: if false;
+      }
+
+      // The org's public key material and the recovery bundle. The bundle is sealed
+      // under the printed recovery code, so reading it is not immediately fatal —
+      // but it is the one artefact that unlocks everything, and it should be handed
+      // out by an endpoint that checks authority rather than by a rule.
+      match /orgKeys/{docId} {
+        allow read, write: if false;
+      }
+
+      // ── Sites ─────────────────────────────────────────────────────────────
+      //
+      // The site registry is the system of record for which region and entity a
+      // site belongs to, so EVERY scope decision in the platform resolves through
+      // it. That makes write access here more consequential than it looks: a site's
+      // region is an authorization input, not a label.
+      //
+      // Read is org-wide and that is deliberate. A site's name and address are not
+      // sensitive, every site picker needs the list, and a record referencing
+      // another site has to be able to render its name. The alternative — scoping
+      // reads to accessible sites — would mean a join per row to display a name.
+      // What it exposes is the shape of the estate, which is acceptable; the API
+      // layer still scopes which sites' RECORDS a caller sees.
+      match /sites/{siteId} {
+        allow read: if inOrg(orgId);
+
+        allow create: if isAdmin(orgId)
+          || (inOrg(orgId) && (
+               hasGrant('region_admin', request.resource.data.region)
+               || hasGrant('entity_admin', request.resource.data.entity)
+             ));
+
+        // ── Both placements must be covered, before AND after ────────────────
+        //
+        // Checking only `request.resource.data` — the INCOMING value — lets a
+        // North Region Admin take over a South site by writing `region: "North"`:
+        // the rule would inspect the new region, find its own, and allow the
+        // write. The site, and every record scoped to it, would silently move
+        // into their authority.
+        //
+        // So the grant must cover the site as it STANDS and as it WOULD BE. A
+        // move between regions or entities therefore requires an Admin, which is
+        // the correct level of authority for re-parenting part of the estate.
+        allow update: if isAdmin(orgId)
+          || (inOrg(orgId) && (
+               (hasGrant('region_admin', resource.data.region)
+                 && hasGrant('region_admin', request.resource.data.region))
+               || (hasGrant('entity_admin', resource.data.entity)
+                 && hasGrant('entity_admin', request.resource.data.entity))
+             ));
+
+        // Retiring a site is a status change, not a deletion — records reference
+        // it forever. Hard delete is reserved to Admin and normally unused.
+        allow delete: if isAdmin(orgId);
+      }
+
+      // ── Module schemas (custom fields + granularity) ───────────────────────
+      // Read by every member — the form engine cannot render without them.
+      // Written only by Admin: a schema edit changes what every site captures.
+      match /moduleSchemas/{moduleId} {
+        allow read: if inOrg(orgId);
+        allow write: if isAdmin(orgId);
+      }
+
+      // ── Audit trail ───────────────────────────────────────────────────────
+      //
+      // Append-only, enforced here rather than by convention: `update` and
+      // `delete` are denied outright, so no code path — including an
+      // authenticated admin, including a mistake — can rewrite history. This is
+      // the property that makes the trail worth having.
+      //
+      // Entries are written server-side; a client create is denied so a caller
+      // cannot forge an entry attributing an action to someone else.
+      match /auditLog/{entryId} {
+        allow read: if isAdmin(orgId)
+          || (inOrg(orgId) && (grants().hasAny(['region_admin:' + resource.data.region])
+                               || grants().hasAny(['entity_admin:' + resource.data.entity])));
+        allow create: if false;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // ── Precomputed analytics ─────────────────────────────────────────────
+      // Written by Cloud Functions only. A client-writable rollup could be used
+      // to fabricate a compliance metric.
+      match /analyticsRollups/{rollupId} {
+        allow read: if inOrg(orgId);
+        allow write: if false;
+      }
+    }

@@ -1,0 +1,306 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Internal audit — audits, and the findings raised beneath them.
+    //
+    // This fragment is owned by the internal-audit module. Other modules add
+    // their own NN-<module>.rules file rather than editing this one.
+    //
+    // ── What this is, and what it is not ─────────────────────────────────────
+    //
+    // Defence in depth. The real gate is apps/web/src/server/audits.ts, which
+    // resolves the site register, runs the schema validator and the cross-field
+    // checks, grades nonconformities and refuses a verifier who wrote the
+    // response being verified. These rules are the coarse version of the same
+    // decisions, so that a direct client write cannot bypass that layer. Read
+    // each condition as "this could never be legitimate", not as the policy.
+    //
+    // ── Why a Site Admin may write here, and may not delete ──────────────────
+    //
+    // Running the audit programme at a site is the site admin's job: they plan
+    // it, they perform it, they record what they found. `canWriteRecord` covers
+    // exactly that, and Employees are absent from it entirely — they read.
+    //
+    // `allow delete: if false` and the soft-delete branch held to
+    // `canDeleteRecord` are the important asymmetry: a site admin can edit an
+    // audit of their own site and cannot withdraw it. The person being audited
+    // must not be able to make the audit disappear. It mirrors
+    // delete:audit_finding in ROLE_PERMISSIONS, which excludes site admins.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/audits/{auditId} {
+
+      // The audit lifecycle. See AUDIT_STATUSES in packages/domain — this list is
+      // the coarse copy, and the fine-grained question (is THIS move legal from
+      // THIS stage) is decided by refuseTransition in the server layer, because a
+      // rule cannot compare positions in a sequence.
+      function isKnownStage(status) {
+        return status in ['planned', 'fieldwork', 'response', 'verification', 'closed'];
+      }
+
+      function isValidAudit(data) {
+        return isKnownStage(data.status)
+          && data.refNo is string
+          && data.standard is string
+          && data.clausesInScope is list
+          // An audit covering nothing has no criteria, so nothing it reports can
+          // be a conformity or a nonconformity against anything.
+          && data.clausesInScope.size() > 0
+          && data.stageHistory is list;
+      }
+
+      // ── Auditor independence, in the one form a rule can express ───────────
+      //
+      // ISO 45001 §9.2.2 requires impartiality: nobody audits their own work. The
+      // server compares the two names case- and space-insensitively and explains
+      // itself; a rule can only manage the exact-match version. Kept anyway,
+      // because a client writing directly is exactly the path that would skip the
+      // readable check, and an audit signed off by its own auditee is void rather
+      // than merely irregular.
+      function auditorIsNotAuditee(data) {
+        return data.leadAuditor != data.auditee;
+      }
+
+      // The stage trail is append-only. A history that can be shortened is not
+      // evidence of anything — an auditor asking "was this sent back twice" needs
+      // the earlier entries to still be there.
+      //
+      // Coarse on purpose: the rules language cannot compare list prefixes, so
+      // this checks that the trail never SHRINKS. Per-entry immutability is
+      // enforced by the server layer, which is the only writer — applyTransition
+      // returns a new array with one entry appended and never rewrites one.
+      function stageHistoryNotDiscarded() {
+        return request.resource.data.stageHistory.size() >= resource.data.stageHistory.size();
+      }
+
+      // The reference number is the audit's identity in every report and
+      // certification pack that quotes it. Two audits sharing one cannot be
+      // untangled afterwards, and an audit that renumbers itself invalidates
+      // whatever has already been sent out.
+      function refNoUnchanged() {
+        return request.resource.data.refNo == resource.data.refNo;
+      }
+
+      // ── Why not immutablesUnchanged() ──────────────────────────────────────
+      //
+      // That shared helper also pins `siteId`, which is right for an incident — an
+      // event happened where it happened. An audit is a planned activity that can
+      // legitimately be re-pointed at another site while it is still `planned`, so
+      // the audit fields are pinned here and the site is allowed to change,
+      // guarded instead by requiring authority over BOTH placements on update.
+      function auditFieldsUnchanged() {
+        return request.resource.data.orgId == resource.data.orgId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.createdBy == resource.data.createdBy;
+      }
+
+      // Withdrawal must go through the soft-delete path and its narrower
+      // authority. Without this, a caller who may edit could stamp `deletedAt`
+      // alongside any other field change: `isSoftDeleteOnly` would be false, the
+      // edit branch would apply, and the delete gate would have been walked
+      // around. Same reasoning as 40-equipment.rules.
+      function deletedAtUnchanged() {
+        return request.resource.data.deletedAt == resource.data.deletedAt;
+      }
+
+      allow read: if canReach(orgId, resource.data);
+
+      allow create: if canWriteRecord(
+                         orgId,
+                         request.resource.data.siteId,
+                         request.resource.data.region,
+                         request.resource.data.entity)
+                    && placementMatches(orgId, request.resource.data)
+                    && hasBaseFields(request.resource.data)
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidAudit(request.resource.data)
+                    && auditorIsNotAuditee(request.resource.data)
+                    // An audit starts at the beginning of its own workflow, with
+                    // an empty trail. Arriving already closed would record that
+                    // findings were raised, answered and verified in one write.
+                    && request.resource.data.status == 'planned'
+                    && request.resource.data.stageHistory.size() == 0
+                    && request.resource.data.deletedAt == null;
+
+      // ── Both placements, before AND after ─────────────────────────────────
+      //
+      // Checking only the incoming placement lets a North Region Admin write
+      // `region: "North"` onto a South site's audit and take the record into their
+      // own authority. Checking only the existing one is the mirror failure: they
+      // could push an audit out to another region, removing it from anyone else's
+      // oversight. So authority is required over the audit as it STANDS and as it
+      // WOULD BE — which means moving one across a region or entity boundary needs
+      // an Admin. Same reasoning as canUpdateAudit in packages/domain.
+      //
+      // Written as two alternatives rather than a conditional: a plain edit needs
+      // write authority over both placements, a withdrawal needs delete authority
+      // over the one it has.
+      allow update: if ((isSoftDeleteOnly()
+                           && canDeleteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity))
+                        || (deletedAtUnchanged()
+                            && canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+                            && canWriteRecord(orgId, request.resource.data.siteId, request.resource.data.region, request.resource.data.entity)))
+                    && placementMatches(orgId, request.resource.data)
+                    && auditFieldsUnchanged()
+                    && refNoUnchanged()
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidAudit(request.resource.data)
+                    && auditorIsNotAuditee(request.resource.data)
+                    && stageHistoryNotDiscarded();
+
+      // Soft delete only, for everyone including an Admin. A withdrawn audit's
+      // findings are exactly what a certification body asks about, so the record
+      // stays and `deletedAt` is stamped. `purge` runs server-side under a
+      // retention policy; no client can destroy an audit record.
+      allow delete: if false;
+
+      // ── Findings ────────────────────────────────────────────────────────────
+      //
+      // Read authority is the SAME as the audit's, deliberately. A principal who
+      // could read an audit but not its findings would see an audit report with
+      // the findings removed — not a smaller version of the truth but a different
+      // claim. One permission resource (`audit_finding`) covers both.
+      //
+      // What separates who may READ a finding's narrative from who may read the
+      // row is not a rule: `description`, `evidence` and `rootCause` are sealed in
+      // the browser under the general key, so widening this rule by accident
+      // yields ciphertext rather than a named colleague's alleged misconduct. That
+      // is enforcement by arithmetic rather than by policy, which is the whole
+      // reason those three fields are encrypted.
+      match /findings/{findingId} {
+
+        function isKnownType(type) {
+          return type in ['conformity', 'opportunity_for_improvement', 'observation',
+                          'minor_nc', 'major_nc'];
+        }
+
+        function isNc(type) {
+          return type in ['minor_nc', 'major_nc'];
+        }
+
+        // The sealed fields must actually be sealed. This is the coarse half of
+        // validateSealedRecord: a narrative that arrives in the clear means either
+        // a client bug or a crafted request, and storing it would put an
+        // allegation about a named person in the clear in a system that reports
+        // itself as encrypted — the failure nobody notices.
+        //
+        // `enc:v1:` is duplicated from SEALED_VALUE_PREFIX in packages/domain,
+        // which is itself duplicated from packages/crypto for a reason recorded in
+        // schema-partial.ts. The rules language cannot import, so this is the
+        // third copy; the domain has a test asserting its copy agrees with
+        // crypto's, and this one is exercised by the rules tests.
+        function narrativeIsSealed(data) {
+          return data.description is string
+            && data.description.matches('^enc:v1:.*')
+            && data.evidence is string
+            && data.evidence.matches('^enc:v1:.*');
+        }
+
+        function isValidFinding(data) {
+          return isKnownType(data.findingType)
+            && data.refNo is string
+            && data.clauseRef is string
+            && data.auditId == auditId
+            && narrativeIsSealed(data)
+            // Grading grounds are plain booleans so a major nonconformity can be
+            // justified and counted. A missing one would make gradeNonconformity
+            // read `undefined` as not-a-ground and silently downgrade.
+            && data.systemAbsent is bool
+            && data.repeatOfClosedFinding is bool
+            && data.immediateRiskOfSeriousHarm is bool
+            && data.legalBreach is bool;
+        }
+
+        // A major nonconformity must record at least one ground for being major.
+        // The server says which grounds and why in a message somebody can act on;
+        // this is the version that survives a client going round it. An
+        // unjustifiable major finding is one the auditee overturns, and every
+        // later major finding is then negotiable.
+        function majorIsJustified(data) {
+          return data.findingType != 'major_nc'
+            || data.systemAbsent
+            || data.repeatOfClosedFinding
+            || data.immediateRiskOfSeriousHarm
+            || data.legalBreach;
+        }
+
+        // Only a nonconformity carries grading grounds. A `conformity` with
+        // `legalBreach: true` is a record whose type and content disagree, and
+        // which one a trend chart believes becomes a coin toss.
+        function groundsMatchType(data) {
+          return isNc(data.findingType)
+            || (!data.systemAbsent
+                && !data.repeatOfClosedFinding
+                && !data.immediateRiskOfSeriousHarm
+                && !data.legalBreach);
+        }
+
+        // Who RAISED a finding and when is the audit trail. A finding whose
+        // author can be rewritten is not evidence of anything, and `raisedBy` is
+        // also what the response and verification are checked against.
+        function provenanceUnchanged() {
+          return request.resource.data.raisedAt == resource.data.raisedAt
+            && request.resource.data.raisedBy == resource.data.raisedBy
+            && request.resource.data.refNo == resource.data.refNo
+            && request.resource.data.orgId == resource.data.orgId
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.createdBy == resource.data.createdBy;
+        }
+
+        // ── Nobody verifies their own response ──────────────────────────────
+        //
+        // Self-certification is the loophole that makes a corrective-action
+        // process theatre, and it is the one rule here that could not be
+        // expressed as a permission: the same site admin may legitimately verify
+        // a colleague's response and not their own.
+        //
+        // The comparison is against the STORED `respondedBy`, not the incoming
+        // one, so a write that sets both in a single request cannot satisfy it by
+        // rewriting history — and `provenanceUnchanged` plus this together mean
+        // the responder is fixed before a verifier can appear.
+        function verifierIsNotResponder() {
+          return request.resource.data.verifiedBy == null
+            || request.resource.data.verifiedBy != resource.data.respondedBy;
+        }
+
+        allow read: if canReach(orgId, resource.data);
+
+        allow create: if canWriteRecord(
+                           orgId,
+                           request.resource.data.siteId,
+                           request.resource.data.region,
+                           request.resource.data.entity)
+                      && placementMatches(orgId, request.resource.data)
+                      && hasBaseFields(request.resource.data)
+                      && isAuthoredByCaller(request.resource.data)
+                      && isValidFinding(request.resource.data)
+                      && majorIsJustified(request.resource.data)
+                      && groundsMatchType(request.resource.data)
+                      // Nothing arrives already answered or already verified. A
+                      // finding created pre-verified would let one write record a
+                      // nonconformity, its correction and the confirmation that
+                      // the correction worked.
+                      && request.resource.data.respondedAt == null
+                      && request.resource.data.verifiedAt == null
+                      && request.resource.data.deletedAt == null;
+
+        allow update: if canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+                      && canWriteRecord(orgId, request.resource.data.siteId, request.resource.data.region, request.resource.data.entity)
+                      && placementMatches(orgId, request.resource.data)
+                      && provenanceUnchanged()
+                      && isAuthoredByCaller(request.resource.data)
+                      && isValidFinding(request.resource.data)
+                      && majorIsJustified(request.resource.data)
+                      && groundsMatchType(request.resource.data)
+                      && verifierIsNotResponder();
+
+        // Soft delete only, and not from a client at all. A finding is the
+        // evidence an audit produced; deleting one is how a nonconformity stops
+        // existing between the audit and the surveillance visit.
+        allow delete: if false;
+      }
+
+      match /revisions/{revisionId} {
+        allow read: if canReach(orgId, resource.data);
+        // Revisions are written server-side so history cannot be authored.
+        allow write: if false;
+      }
+    }

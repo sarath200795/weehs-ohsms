@@ -1,0 +1,56 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // CCTV: the camera register, and requests to release footage.
+    //
+    // Owned by the cctv module. Defence in depth only — the real gate is
+    // apps/web/src/server/cctv.ts. Read each condition as "this could never be
+    // legitimate", not as the policy.
+    //
+    // ── Why the two halves have different rules ──────────────────────────────
+    //
+    // A camera is infrastructure: where it is, what it covers, whether it is
+    // recording. Site admins maintain that, so `canWriteRecord` applies.
+    //
+    // A footage request is a request to look at people. Its justification and the
+    // person it would be released to are sealed client-side, which means a rule
+    // cannot inspect them — so the only safe posture is to let the server own the
+    // write entirely. A client that could create its own approved footage request
+    // could authorise itself to view recordings of staff.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/cctvCameras/{cameraId} {
+      allow read: if inOrg(orgId);
+
+      allow create: if hasBaseFields(request.resource.data)
+        && isAuthoredByCaller(request.resource.data)
+        && placementMatches(orgId, request.resource.data)
+        && canWriteRecord(orgId, request.resource.data.siteId,
+                          request.resource.data.region, request.resource.data.entity);
+
+      // Both placements must be covered, before AND after: an update that moved a
+      // camera to a site the caller cannot reach would otherwise be permitted by
+      // checking only one of them.
+      allow update: if immutablesUnchanged()
+        && canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+        && canWriteRecord(orgId, request.resource.data.siteId,
+                          request.resource.data.region, request.resource.data.entity);
+
+      allow delete: if false;
+
+      // Health checks are the evidence a camera was verified as working. Append-only
+      // from a client's point of view: a failed check that can be edited away is
+      // worth less than no check at all.
+      match /healthChecks/{checkId} {
+        allow read: if inOrg(orgId);
+        allow write: if false;
+      }
+    }
+
+    match /organizations/{orgId}/cctvFootageRequests/{requestId} {
+      // Scoped, not org-wide. A footage request names who asked to see recordings of
+      // whom, which is not information the whole organization needs.
+      allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && canReachRecord(orgId, resource.data.siteId,
+                                          resource.data.region, resource.data.entity));
+
+      allow write: if false;
+    }

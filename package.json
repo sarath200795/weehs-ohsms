@@ -1,0 +1,45 @@
+{
+  "name": "weehs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WEEHS — Occupational Health & Safety Management System",
+  "packageManager": "npm@11.13.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "typecheck": "turbo run typecheck && npm run typecheck:tests",
+    "typecheck:tests": "tsc -p tests/tsconfig.json",
+    "lint": "eslint .",
+    "test": "turbo run test",
+    "test:watch": "turbo run test:watch",
+    "rules:build": "node scripts/build-rules.mjs",
+    "rules:test": "npm run rules:build && node scripts/rules-test.mjs",
+    "emulators": "npm run rules:build && firebase emulators:start",
+    "seed": "node scripts/seed.mjs",
+    "format": "prettier --write \"**/*.{ts,tsx,js,mjs,json,md}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,json,md}\"",
+    "arch": "depcruise --config .dependency-cruiser.cjs --output-type err packages apps",
+    "verify": "npm run typecheck && npm run lint && npm run test && npm run arch && npm run rules:test",
+    "seed:admin": "node scripts/seed-admin.mjs"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.1",
+    "@types/node": "^22.10.0",
+    "dependency-cruiser": "^16.10.0",
+    "eslint": "^9.18.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "firebase": "^12.17.1",
+    "prettier": "^3.4.2",
+    "turbo": "^2.3.3",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.20.0",
+    "vitest": "^2.1.8"
+  }
+}

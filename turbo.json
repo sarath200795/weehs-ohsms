@@ -1,0 +1,53 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "ui": "stream",
+
+  // ── Why concurrency is capped ────────────────────────────────────────────────
+  //
+  // Turbo defaults to running every ready task at once. On 12 cores that means ten
+  // vitest processes competing, and the result was not a slow run but a WRONG one:
+  // packages/crypto derives keys with PBKDF2 at 600k iterations, which is
+  // deliberately expensive, and under that load its tests timed out while five
+  // adapter test FILES failed to load at all — a worker-startup failure, not an
+  // assertion.
+  //
+  // Every one of them passed in isolation and passed again at --concurrency=1. So
+  // the failures were contention, and a suite that fails only when the machine is
+  // busy is worse than a slow one: it teaches people that red is noise.
+  //
+  // Four leaves headroom for the vitest workers each task spawns. Raise it only
+  // with evidence, and never past the point where the crypto suite starts timing
+  // out again.
+  "concurrency": "4",
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**"]
+    },
+    "typecheck": {
+      "dependsOn": ["^build"]
+    },
+    // The root `lint` script runs one ESLint pass over every workspace, because a
+    // single type-aware program is cheaper than one per package and it also covers
+    // packages that never got a `lint` script of their own. This task remains so
+    // that `turbo run lint --filter=…` still works for a single workspace.
+    //
+    // No `dependsOn`: ESLint reads source, not build output, so waiting on `^build`
+    // would only delay the fastest check in the pipeline.
+    "lint": {
+      "dependsOn": [],
+      "outputs": []
+    },
+    "test": {
+      "dependsOn": ["^build"]
+    },
+    "test:watch": {
+      "cache": false,
+      "persistent": true
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true
+    }
+  }
+}

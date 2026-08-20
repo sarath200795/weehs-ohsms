@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "exactOptionalPropertyTypes": true,
+
+    "sourceMap": true,
+
+    "paths": {
+      // Declared here only so tooling that reads this file (dependency-cruiser)
+      // can resolve the web app's own `@/…` imports. Packages reaching into the
+      // app is forbidden by the `packages-never-import-the-app` rule, so this
+      // mapping cannot be abused unnoticed.
+      "@/*": ["./apps/web/src/*"],
+      "@weehs/domain": ["./packages/domain/src/index.ts"],
+      "@weehs/ports": ["./packages/ports/src/index.ts"],
+      "@weehs/adapters-firebase": ["./packages/adapters-firebase/src/index.ts"],
+      "@weehs/crypto": ["./packages/crypto/src/index.ts"],
+      "@weehs/forms": ["./packages/forms/src/index.ts"],
+      "@weehs/ui": ["./packages/ui/src/index.ts"]
+    }
+  },
+  "exclude": ["node_modules", "dist", ".next", ".turbo"]
+}

@@ -1,0 +1,28 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Analytics rollups.
+    //
+    // 20-org.rules already carries an `analyticsRollups` block permitting an
+    // org-wide read and no client write. This fragment does not restate it — two
+    // match blocks on one path would make the effective policy the union of both,
+    // which is exactly how a rule gets widened by accident.
+    //
+    // ── Why the org-wide read there is right, and its one limit ──────────────
+    //
+    // A rollup holds counts and rates, never a record. There is nothing in it that
+    // identifies a person, and safety performance is meant to be visible: hiding
+    // the injury rate from the people exposed to it defeats the purpose.
+    //
+    // The limit is that a SITE rollup keyed `site:<siteId>` is still readable by
+    // anyone in the org. That is a deliberate call — a site's incident count is not
+    // sensitive in the way its incident narratives are — but if an org ever needs
+    // per-site figures restricted, this is the file to add that rule to, and the
+    // key format is what makes it possible: the scope is in the document id.
+    //
+    // ── Writes stay server-only ─────────────────────────────────────────────
+    //
+    // A client-writable rollup is a client-writable safety metric. Someone could
+    // publish an LTIFR of zero without touching a single incident record, and every
+    // downstream report would repeat it. The recomputation runs server-side from the
+    // source records, and the reconciler exists precisely because even a correct
+    // writer can drift.
+    // ─────────────────────────────────────────────────────────────────────────

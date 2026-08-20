@@ -1,0 +1,44 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Controlled documents: policies, procedures, SDS, certificates.
+    //
+    // Owned by the documents module. Defence in depth only — the real gate is
+    // apps/web/src/server/documents.ts.
+    //
+    // ── Why reads are org-wide here and scoped elsewhere ─────────────────────
+    //
+    // Because the point of a controlled document is that people read it. A safety
+    // data sheet nobody can open is worse than useless: somebody handling the
+    // substance needs it, and scoping the register by grant would hide the SDS for
+    // a chemical from the contractor working with it.
+    //
+    // What stays protected is the ability to CHANGE what a document says. Version,
+    // approval state and effective date are the record that a procedure was in force
+    // on a given day, which is exactly what an investigation turns on.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/documents/{documentId} {
+      allow read: if inOrg(orgId);
+
+      // Writes go through the server so the approval lifecycle, the review-date
+      // arithmetic and version supersession are enforced in one place. A client that
+      // could write here directly could mark its own draft approved, or move an
+      // effective date backwards so a procedure appears to have been in force during
+      // an incident it was written after.
+      allow write: if false;
+
+      // Versions are the historical record. Immutable by construction: a superseded
+      // version that can be edited destroys the ability to say what the procedure
+      // actually said at the time.
+      match /versions/{versionId} {
+        allow read: if inOrg(orgId);
+        allow write: if false;
+      }
+
+      // Acknowledgements are evidence that a named person read a named version. A
+      // client-writable acknowledgement is a signature anyone could forge, which
+      // makes the whole training-and-competence record worthless.
+      match /acknowledgements/{ackId} {
+        allow read: if isAdmin(orgId) || (inOrg(orgId) && resource.data.uid == request.auth.uid);
+        allow write: if false;
+      }
+    }

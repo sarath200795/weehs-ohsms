@@ -1,0 +1,108 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI — the same gate as `npm run verify`, split so a red build names its cause.
+#
+# `verify` chains its checks with `&&`, which is right on a developer's machine
+# (stop at the first failure, fix it, run again) and wrong here, where the whole
+# point is to learn everything that is broken from one push. So the checks run as
+# separate steps guarded with `!cancelled()`: each one reports its own verdict and
+# the job still fails if any of them did.
+#
+# The emulator suite is a separate job rather than a fifth step, because it is the
+# only check that needs a JDK and a Firestore emulator, and it takes longer than
+# the other four together. Keeping it independent means a lint failure does not
+# hide a rules regression, and vice versa.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+# A second push to the same branch makes the first run's answer irrelevant.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The floor declared in package.json's `engines`. CI should run what the project
+  # claims to support, not whatever the runner image happens to ship.
+  NODE_VERSION: '20'
+
+jobs:
+  checks:
+    name: typecheck · lint · test · arch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # `ci`, not `install`: it installs exactly what package-lock.json pins and
+      # fails if package.json has drifted from it, which is a defect worth failing
+      # on rather than silently resolving.
+      - run: npm ci
+
+      - name: Typecheck
+        if: ${{ !cancelled() }}
+        run: npm run typecheck
+
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: npm run lint
+
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: npm run test
+
+      # The architecture boundaries from .dependency-cruiser.cjs. This is the check
+      # that keeps the datastore seam real; without it the rules are documentation.
+      - name: Architecture boundaries
+        if: ${{ !cancelled() }}
+        run: npm run arch
+
+  emulator:
+    name: firestore rules & integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # firebase-tools needs a JDK 21 or newer for the Firestore emulator.
+      #
+      # scripts/rules-test.mjs discovers a JDK per command rather than relying on
+      # the machine's default, and it consults WEEHS_JAVA_HOME, then JAVA_HOME,
+      # then the well-known install roots. setup-java exports JAVA_HOME, so the
+      # script finds 21 on its second candidate and never reaches the guesswork —
+      # which is the point of setting it up explicitly instead of hoping a runner
+      # image's default Java happens to be new enough this month.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci
+
+      # Assembles firestore.rules from rules/*.rules, boots the emulator, runs
+      # tests/rules and tests/integration against it, and tears it down.
+      - name: Rules & integration suite
+        env:
+          # firebase-tools is not a dependency of this repo — rules-test.mjs shells
+          # out to `npx firebase`. On a developer's machine npx asks before fetching
+          # it; here there is nobody to answer, and the prompt would read as a hang
+          # until the job times out.
+          NPM_CONFIG_YES: 'true'
+        run: npm run rules:test

@@ -1,0 +1,46 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Training: the course catalogue, delivered sessions, and per-person records.
+    //
+    // Owned by the training module. Defence in depth only — the real gate is
+    // apps/web/src/server/training.ts.
+    //
+    // ── Three collections, three different read postures ─────────────────────
+    //
+    // A COURSE is a catalogue entry. Org-wide readable: anyone should be able to see
+    // what training exists and how long it stays valid.
+    //
+    // A SESSION is a delivery — date, trainer, attendance. Scoped, because it names
+    // who was and was not there.
+    //
+    // A RECORD links a named person to a competency and an expiry date. Its identity
+    // fields are sealed client-side, so a rule cannot read them; what a rule can do
+    // is stop the wrong people fetching the rows at all. Both apply — the encryption
+    // decides what the fields MEAN, this decides who gets the document.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/trainingCourses/{courseId} {
+      allow read: if inOrg(orgId);
+      allow write: if false;
+    }
+
+    match /organizations/{orgId}/trainingSessions/{sessionId} {
+      allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && canReachRecord(orgId, resource.data.siteId,
+                                          resource.data.region, resource.data.entity));
+      allow write: if false;
+    }
+
+    match /organizations/{orgId}/trainingRecords/{recordId} {
+      // The subject may always read their own record. Somebody must be able to check
+      // whether their own certification has lapsed without asking an administrator,
+      // and refusing that is how people end up working on an expired ticket.
+      allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && (
+             canReachRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+             || resource.data.subjectUid == request.auth.uid
+           ));
+
+      // Server-only. A client-writable training record is a self-issued competency:
+      // somebody could grant themselves the certification that permits the work.
+      allow write: if false;
+    }

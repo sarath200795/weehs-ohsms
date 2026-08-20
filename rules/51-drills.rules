@@ -1,0 +1,200 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Mock drills — planned emergency rehearsals and real activations.
+    //
+    // This fragment is owned by the drills module. Other modules add their own
+    // NN-<module>.rules file rather than editing this one; build-rules.mjs
+    // concatenates them in filename order.
+    //
+    // ── What this is, and what it is not ─────────────────────────────────────
+    //
+    // Defence in depth. The real gate is apps/web/src/server/drills.ts, which
+    // resolves the site register, runs the schema validator and the cross-field
+    // checks, and decides authority with can(). These rules are the coarse version
+    // of the same decisions, so a direct client write cannot bypass that layer.
+    // Read each condition as "this could never be legitimate", not as the policy.
+    //
+    // ── Why a Site Admin may write here, unlike /riskAssessments ─────────────
+    //
+    // Running the drill programme at a site IS the site admin's job: they schedule
+    // it, they hold the stopwatch, they write the debrief. So this file uses the
+    // shared `canWriteRecord`, which includes site admins, where 45-risk.rules
+    // deliberately does not. That difference is decided in
+    // packages/domain/src/rbac.ts — SITE_ADMIN_WRITABLE excludes 'risk' and includes
+    // 'drill' — and if it is ever meant to change, rbac.ts is where it changes first.
+    //
+    // What a site admin may NOT do is delete. `canDeleteRecord` excludes them, which
+    // mirrors delete:drill in ROLE_PERMISSIONS: the person under most pressure to
+    // make a failed drill disappear is the person whose site failed it.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/mockDrills/{drillId} {
+
+      // The nine scenarios are code, not configuration, in the sense that matters
+      // here: the cadence interval, the target time and whether an assembly point
+      // applies are all keyed off this value, so a tenth scenario arriving from a
+      // client would be a record nothing can compute a compliance state for. See
+      // DRILL_TYPES in packages/domain/src/drill.ts.
+      //
+      // Note this is INTENTIONALLY the shipped list rather than the org's own
+      // schema options, which a rule cannot read without a get() on every document —
+      // the cost the header of 10-helpers.rules explains. An org that adds a
+      // scenario in Organization Settings will have its writes refused here until
+      // this list is widened, which is the safe direction: a scenario the platform
+      // does not know is a scenario it cannot judge.
+      function isKnownScenario(t) {
+        return t in [
+          'Fire Emergency', 'Chemical Spill', 'Electrical Outage', 'Severe Weather',
+          'Armed Aggressor', 'Earthquake', 'Medical Emergency', 'Civil Threat',
+          'Workplace Violence'
+        ];
+      }
+
+      // See DRILL_EVENT_TYPES. A real activation counts towards the site's cadence,
+      // so which of the two this is changes what the compliance report says.
+      function isKnownEventType(t) {
+        return t in ['Mock Drill', 'Real Emergency'];
+      }
+
+      // The pipeline, from DRILL_STAGES. There is deliberately no 'cancelled' — see
+      // the note on DRILL_STAGES for why a cancel button would be a way to clear a
+      // missed drill off the overdue list without the drill having happened.
+      function isKnownStage(s) {
+        return s in ['planned', 'conducted', 'debriefed', 'closed'];
+      }
+
+      // ── The numbers stay plain, so the rules can actually check them ────────
+      //
+      // Every measurement on a drill record is unencrypted (see the note on the
+      // MockDrill interface), which is what makes a shape check possible at all. A
+      // sealed evacuation time would be an opaque string here and on every chart.
+      //
+      // `is number` rather than `is int`, for the same reason as 45-risk.rules:
+      // both SDKs normally encode 84 as an integer, but "normally" is not a property
+      // to stake a write on, and if any client sent 84.0 as a double `is int` would
+      // DENY a perfectly good drill record with no useful message. Non-integers are
+      // refused in the API layer, where the person filling the form is told why.
+      function isCountOrNull(v) {
+        return v == null || (v is number && v >= 0);
+      }
+
+      function measurementsOk(d) {
+        return isCountOrNull(d.evacuationSeconds)
+          && isCountOrNull(d.targetEvacuationSeconds)
+          && isCountOrNull(d.responseSeconds)
+          && isCountOrNull(d.headcountExpected)
+          && isCountOrNull(d.headcountAccounted);
+      }
+
+      function isValidDrill(d) {
+        return isKnownScenario(d.drillType)
+          && isKnownEventType(d.eventType)
+          && isKnownStage(d.status)
+          && d.ref is string
+          && d.assemblyPointVerified is bool
+          && d.teamsAlerted is list
+          && d.stageHistory is list
+          && measurementsOk(d);
+      }
+
+      // The reference IS the document id. A record whose stored ref differs from its
+      // id has two identities, and which one a printed report or an export believes
+      // becomes a coin toss. Same guarantee as equipment's serial number.
+      function identityMatchesId(d, id) {
+        return d.ref == id;
+      }
+
+      // ── At least one date, always ───────────────────────────────────────────
+      //
+      // A record with neither a planned nor a conducted date has no schedule state
+      // but 'unscheduled' for ever: it never appears on a due list and it never
+      // counts towards a cadence. It could not be a legitimate write from any
+      // client, which is the standard for putting something in a rule.
+      function hasADate(d) {
+        return d.plannedDate != null || d.conductedDate != null;
+      }
+
+      // ── The stage history is append-only ───────────────────────────────────
+      //
+      // A drill's history is the evidence that it was planned before it was run and
+      // debriefed after. A history that can be shortened is not evidence of
+      // anything — and the entry a site would most want to remove is the one saying
+      // a debrief was sent back for rework.
+      //
+      // Coarse on purpose: the rules language cannot compare list prefixes, so this
+      // checks only that the history never SHRINKS. Per-entry immutability is
+      // enforced by applyTransition in packages/domain/src/workflow.ts, which is the
+      // only writer.
+      function historyNotDiscarded() {
+        return request.resource.data.stageHistory.size() >= resource.data.stageHistory.size();
+      }
+
+      // Withdrawal must go through the soft-delete path and its narrower authority.
+      // Without this, a caller who may edit could stamp `deletedAt` alongside any
+      // other field change: `isSoftDeleteOnly` would be false, the edit branch would
+      // apply, and the delete gate would have been walked around.
+      function deletedAtUnchanged() {
+        return request.resource.data.deletedAt == resource.data.deletedAt;
+      }
+
+      allow read: if canReach(orgId, resource.data);
+
+      allow create: if canWriteRecord(
+                         orgId,
+                         request.resource.data.siteId,
+                         request.resource.data.region,
+                         request.resource.data.entity)
+                    && placementMatches(orgId, request.resource.data)
+                    && hasBaseFields(request.resource.data)
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidDrill(request.resource.data)
+                    && identityMatchesId(request.resource.data, drillId)
+                    && hasADate(request.resource.data)
+                    // A drill starts at the beginning of the pipeline. Nothing
+                    // arrives already debriefed or closed, because the history that
+                    // would prove it was is empty.
+                    && request.resource.data.stageHistory.size() == 0
+                    // Nothing arrives already withdrawn.
+                    && request.resource.data.deletedAt == null;
+
+      // ── Placement is frozen, unlike equipment ──────────────────────────────
+      //
+      // `immutablesUnchanged()` pins orgId, createdAt, createdBy AND siteId, and the
+      // siteId part is the interesting one. 40-equipment.rules deliberately does NOT
+      // use this helper, because an extinguisher is a physical object that gets
+      // carried to another building. A drill is an EVENT: it happened where it
+      // happened, exactly like an incident, so moving one is not an amendment.
+      //
+      // That makes a cross-scope capture impossible rather than merely refused, which
+      // is why this file does not need equipment's both-placements dance. The API
+      // layer still checks authority over both placements (canUpdateDrill) so the two
+      // layers ask the same question.
+      //
+      // A soft delete is held to the DELETE authority instead: `canDeleteRecord`
+      // excludes site admins. Written as two alternatives rather than a conditional,
+      // so an ordinary edit that touches neither `deletedAt` nor the placement
+      // satisfies the second and is not dragged up to delete authority.
+      allow update: if ((isSoftDeleteOnly()
+                           && canDeleteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity))
+                        || (deletedAtUnchanged()
+                            && canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)))
+                    && placementMatches(orgId, request.resource.data)
+                    && immutablesUnchanged()
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidDrill(request.resource.data)
+                    && identityMatchesId(request.resource.data, drillId)
+                    && hasADate(request.resource.data)
+                    && historyNotDiscarded();
+
+      // Soft delete only, for everyone including an Admin. A drill that failed and
+      // was then destroyed leaves a hole in the audit trail exactly where an
+      // investigator would look, so the record stays and `deletedAt` is stamped.
+      // `purge` runs server-side under a retention policy; no client can destroy the
+      // evidence that an evacuation did not work.
+      allow delete: if false;
+
+      match /revisions/{revisionId} {
+        allow read: if canReach(orgId, resource.data);
+        // Revisions are written server-side so history cannot be authored.
+        allow write: if false;
+      }
+    }

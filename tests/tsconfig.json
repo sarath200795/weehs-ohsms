@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+
+  // ── Why tests/ needs its own tsconfig ────────────────────────────────────────
+  //
+  // `npm run typecheck` is `turbo run typecheck`, which only reaches workspaces —
+  // and `workspaces` is `["packages/*", "apps/*"]`. tests/ is neither, so until this
+  // file existed nothing type-checked it.
+  //
+  // That was not cosmetic. ClosureContext.openActionCount documents that a caller
+  // who forgets it "gets a type error rather than a silent zero, which here would
+  // mean an incident closing with outstanding work" — and tests/integration/
+  // incident-write.test.ts had forgotten it, passing a `capa` array that is not even
+  // a field on the type. It got the silent zero the comment promised was impossible,
+  // and the suite failed at runtime instead of at compile time.
+  //
+  // A guarantee written as a type is only worth what the type checker actually reads.
+  "extends": "../tsconfig.base.json",
+
+  "compilerOptions": {
+    // Tests are never emitted; they run through vitest's own transform.
+    "noEmit": true,
+    "types": ["node"]
+  },
+
+  "include": ["**/*.ts"]
+}

@@ -1,0 +1,14 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Default deny.
+    //
+    // Anything not matched by a fragment above falls here. A new collection is
+    // therefore inaccessible until someone writes a rule for it, which is the
+    // correct default: the alternative — a permissive catch-all — is how a
+    // collection ends up readable by the wrong tenant because nobody remembered
+    // it existed.
+    // ─────────────────────────────────────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,301 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // HSE committees, and the meetings held under them.
+    //
+    // This fragment is owned by the committee module. Other modules add their own
+    // NN-<module>.rules file rather than editing this one.
+    //
+    // ── What this is, and what it is not ─────────────────────────────────────
+    //
+    // Defence in depth. The real gate is apps/web/src/server/committees.ts, which
+    // resolves the site register, runs the schema validator, reconstructs the roster
+    // as of a meeting date and decides authority with can(). These rules are the
+    // coarse version of the same decisions, so a direct client write cannot bypass
+    // that layer. Read each condition as "this could never be legitimate", not as
+    // the policy.
+    //
+    // ── Why a Site Admin may write here, and what that costs ─────────────────
+    //
+    // Running the site's committee IS the site admin's job: they convene it, they
+    // chair or minute it, they log what was decided. `canWriteRecord` encodes that,
+    // and Employees are absent from it entirely — they read, which matters, because
+    // the register is how the workforce finds out who represents them and whether
+    // the committee is actually meeting.
+    //
+    // The cost, stated plainly: a site admin can therefore also change who sits on
+    // their own statutory safety committee, and those are the people who hold the
+    // site's management to account. If that is too much, the fix belongs in
+    // ROLE_PERMISSIONS (SITE_ADMIN_WRITABLE currently includes 'committee'), not in
+    // a role test here — see the same note in packages/domain/src/committee.ts.
+    //
+    // ── What these rules deliberately cannot check ───────────────────────────
+    //
+    // QUORUM. It depends on the roster as it stood on the meeting date, which means
+    // filtering a list of maps by two nullable dates and cross-referencing a second
+    // list — none of which the rules language can express. That is fine, because
+    // quorum is not an authorization question: it is a COMPUTED verdict, never
+    // stored, so there is no stored field a client could lie about. A crafted write
+    // can put a false attendance register in the store, and the register is exactly
+    // what an audit reads back; it cannot make an inquorate meeting report as valid.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/committees/{committeeId} {
+
+      // The committee lifecycle. See COMMITTEE_STATUSES in packages/domain.
+      function isKnownCommitteeStatus(status) {
+        return status in ['draft', 'active', 'dissolved'];
+      }
+
+      // The five kinds are code, not configuration: the statutory composition and
+      // quorum floors, the default cadence and the register's grouping are all keyed
+      // off this value, so a sixth kind arriving from a client would be a committee
+      // nothing can judge. See COMMITTEE_TYPES.
+      function isKnownCommitteeType(type) {
+        return type in [
+          'safety_committee',
+          'site_hse',
+          'management_review',
+          'contractor_safety',
+          'welfare'
+        ];
+      }
+
+      function isKnownFrequency(frequency) {
+        return frequency in ['monthly', 'quarterly', 'half_yearly', 'annual'];
+      }
+
+      // The quorum numbers must be integers, and the total must be at least one.
+      //
+      // This is the one substantive value check worth having here rather than only in
+      // the server layer. A quorum of zero means a meeting nobody attended counts,
+      // and a fractional one means the comparison in assessQuorum silently never
+      // matches — either way every meeting reads as valid, which is the exact
+      // direction this module must not fail in. The STATUTORY floor is not checked
+      // here: it depends on the committee's type in a way that would need four more
+      // branches for no extra safety, and validateQuorumFields is the gate for it.
+      function hasUsableQuorum(data) {
+        return data.quorumMinAttendees is int
+          && data.quorumMinAttendees >= 1
+          && data.quorumMinManagement is int
+          && data.quorumMinManagement >= 0
+          && data.quorumMinWorkers is int
+          && data.quorumMinWorkers >= 0
+          && data.quorumRequiresChair is bool;
+      }
+
+      function isValidCommittee(data) {
+        return isKnownCommitteeType(data.type)
+          && isKnownCommitteeStatus(data.status)
+          && isKnownFrequency(data.frequency)
+          && data.name is string
+          && data.name.size() > 0
+          && data.members is list
+          && hasUsableQuorum(data);
+      }
+
+      // ── Why not immutablesUnchanged() ───────────────────────────────────────
+      //
+      // That shared helper also pins `siteId`, which is right for an incident — an
+      // event happened where it happened. A committee is a standing body that can be
+      // re-scoped when two sites merge, so the site is allowed to change and is
+      // guarded instead by requiring authority over BOTH placements on update. Same
+      // shape as the equipment fragment, for a different reason.
+      function auditFieldsUnchanged() {
+        return request.resource.data.orgId == resource.data.orgId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.createdBy == resource.data.createdBy;
+      }
+
+      // The roster is append-only, and this is the coarse half of that guarantee.
+      //
+      // Quorum for a past meeting is judged against the roster as it stood on the
+      // day, reconstructed from each member's appointedOn/steppedDownOn. Deleting a
+      // member therefore does not merely lose a name — it makes every meeting that
+      // person attended unjudgeable, which is a quiet way to make an inconvenient
+      // meeting stop being inconvenient.
+      //
+      // Coarse on purpose: the rules language cannot compare list prefixes or match
+      // maps by id, so this only checks that the roster never SHRINKS. Per-member
+      // immutability is enforced by `rosterRemovals` in the server layer, which is
+      // the only writer.
+      function rosterNotShrunk() {
+        return request.resource.data.members.size() >= resource.data.members.size();
+      }
+
+      // The stage history is append-only for the same reason as an incident's:
+      // "the committee lapsed for eight months and was reconstituted" is precisely
+      // what an inspector asks about, and a history that can be shortened is not
+      // evidence of anything.
+      function stageHistoryNotDiscarded() {
+        return request.resource.data.stageHistory.size() >= resource.data.stageHistory.size();
+      }
+
+      // Withdrawal must go through the soft-delete path and its narrower authority.
+      // Without this, a caller who may edit could stamp `deletedAt` alongside any
+      // other field change: `isSoftDeleteOnly` would be false, the edit branch would
+      // apply, and the delete gate would have been walked around.
+      function deletedAtUnchanged() {
+        return request.resource.data.deletedAt == resource.data.deletedAt;
+      }
+
+      allow read: if canReach(orgId, resource.data);
+
+      allow create: if canWriteRecord(
+                         orgId,
+                         request.resource.data.siteId,
+                         request.resource.data.region,
+                         request.resource.data.entity)
+                    && placementMatches(orgId, request.resource.data)
+                    && hasBaseFields(request.resource.data)
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidCommittee(request.resource.data)
+                    // Nothing arrives already withdrawn, and nothing arrives already
+                    // dissolved — a committee that was never active cannot have come
+                    // to an end, and creating one in that state would fabricate a
+                    // history of consultation that never happened.
+                    && request.resource.data.deletedAt == null
+                    && request.resource.data.status != 'dissolved'
+                    && request.resource.data.stageHistory.size() == 0;
+
+      // ── Both placements, before AND after ───────────────────────────────────
+      //
+      // Checking only the incoming placement lets a North Region Admin write
+      // `region: "North"` onto a South site's committee and take the record into
+      // their own authority. Checking only the existing one is the mirror failure:
+      // they could push a committee out to another region, removing it from anyone
+      // else's oversight. So authority is required over the committee as it STANDS
+      // and as it WOULD BE — which means moving one across a region or entity
+      // boundary needs an Admin.
+      //
+      // A soft delete is held to DELETE authority instead: `canDeleteRecord`
+      // excludes site admins, mirroring delete:committee in ROLE_PERMISSIONS.
+      // Written as two alternatives rather than a conditional: a plain edit needs
+      // write authority over both placements, a withdrawal needs delete authority
+      // over the one it has. An ordinary touch that changes neither `deletedAt` nor
+      // the placement satisfies the second alternative, so it is not dragged up to
+      // delete authority.
+      allow update: if ((isSoftDeleteOnly()
+                           && canDeleteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity))
+                        || (deletedAtUnchanged()
+                            && canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+                            && canWriteRecord(orgId, request.resource.data.siteId, request.resource.data.region, request.resource.data.entity)))
+                    && placementMatches(orgId, request.resource.data)
+                    && auditFieldsUnchanged()
+                    && isAuthoredByCaller(request.resource.data)
+                    && isValidCommittee(request.resource.data)
+                    && rosterNotShrunk()
+                    && stageHistoryNotDiscarded();
+
+      // Soft delete only, for everyone including an Admin. A committee's minutes are
+      // the record of whether an organization consulted its workforce; `purge` runs
+      // server-side under a retention policy and no client can destroy one.
+      allow delete: if false;
+
+      // ── Meetings ──────────────────────────────────────────────────────────
+      //
+      // A subcollection, mirroring injuries under incidents. The authority is the
+      // PARENT's authority — there is no `meeting` resource in ROLE_PERMISSIONS and
+      // this module does not invent one — but these rules cannot read the parent
+      // without a get(), which would cost a document read per row on every list (see
+      // rules/10-helpers.rules on why that is avoided). So the meeting carries its
+      // own denormalised placement and is checked against that, with
+      // `placementMatches` and the server layer keeping it honest.
+      match /meetings/{meetingId} {
+
+        function isKnownMeetingStatus(status) {
+          return status in ['scheduled', 'held', 'minutes_circulated', 'closed'];
+        }
+
+        function isKnownMeetingKind(kind) {
+          return kind in ['regular', 'extraordinary'];
+        }
+
+        // `heldOn` is the date every cadence calculation measures from, and
+        // `attendance` is what quorum is counted over. Neither may be absent or the
+        // wrong type, because both are read by code that has no sensible answer for
+        // a missing value.
+        function isValidMeeting(data) {
+          return isKnownMeetingKind(data.kind)
+            && isKnownMeetingStatus(data.status)
+            && data.heldOn is string
+            && data.attendance is list
+            && data.committeeId == committeeId;
+        }
+
+        // ── The check that makes the encryption declaration true here ─────────
+        //
+        // `minutes` and `decisions` are declared encrypted:general, and the browser
+        // seals them before they are sent (committee-meeting-form.tsx). A field
+        // marked encrypted that arrives as plaintext is the worst available
+        // outcome: a promise of protection that was never kept, with nothing to
+        // reveal it. The server layer refuses it via validateSealedRecord; this is
+        // the coarse half, so a direct client write cannot store a grievance in the
+        // clear.
+        //
+        // Blank is allowed, because a scheduled meeting has no minutes yet. The
+        // prefix is `enc:v1:` — the same constant schema-partial.ts documents.
+        function isSealedOrBlank(value) {
+          return value is string && (value == '' || value.matches('^enc:v1:.*'));
+        }
+
+        function sealedFieldsAreSealed(data) {
+          return isSealedOrBlank(data.minutes) && isSealedOrBlank(data.decisions);
+        }
+
+        // Minutes are append-only in the sense that matters: they may be amended
+        // while the record is open, but the meeting DATE cannot move once the
+        // meeting has happened. Re-dating a held meeting is how a committee buys
+        // itself a fresh cadence interval without meeting.
+        function heldOnUnchangedOnceHeld() {
+          return resource.data.status == 'scheduled'
+            || request.resource.data.heldOn == resource.data.heldOn;
+        }
+
+        function meetingStageHistoryNotDiscarded() {
+          return request.resource.data.stageHistory.size() >= resource.data.stageHistory.size();
+        }
+
+        allow read: if canReach(orgId, resource.data);
+
+        allow create: if canWriteRecord(
+                           orgId,
+                           request.resource.data.siteId,
+                           request.resource.data.region,
+                           request.resource.data.entity)
+                      && placementMatches(orgId, request.resource.data)
+                      && hasBaseFields(request.resource.data)
+                      && isAuthoredByCaller(request.resource.data)
+                      && isValidMeeting(request.resource.data)
+                      && sealedFieldsAreSealed(request.resource.data)
+                      && request.resource.data.deletedAt == null
+                      && request.resource.data.stageHistory.size() == 0;
+
+        // Withdrawing a meeting is held to DELETE authority, not edit. A set of
+        // minutes is the record of a consultation, and the person under most
+        // pressure to make an inconvenient meeting disappear is the person it was
+        // inconvenient for. A meeting is never MOVED between sites — it happened
+        // where it happened — so unlike its parent the placement is pinned.
+        allow update: if ((isSoftDeleteOnly()
+                             && canDeleteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity))
+                          || (deletedAtUnchanged()
+                              && canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)))
+                      && immutablesUnchanged()
+                      && isAuthoredByCaller(request.resource.data)
+                      && isValidMeeting(request.resource.data)
+                      && sealedFieldsAreSealed(request.resource.data)
+                      && heldOnUnchangedOnceHeld()
+                      && meetingStageHistoryNotDiscarded();
+
+        allow delete: if false;
+
+        match /revisions/{revisionId} {
+          allow read: if canReach(orgId, resource.data);
+          // Revisions are written server-side so history cannot be authored.
+          allow write: if false;
+        }
+      }
+
+      match /revisions/{revisionId} {
+        allow read: if canReach(orgId, resource.data);
+        allow write: if false;
+      }
+    }

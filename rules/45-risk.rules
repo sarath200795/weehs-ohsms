@@ -1,0 +1,122 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Risk assessments (HIRA).
+    //
+    // This fragment is owned by the risk module. Other modules add their own
+    // NN-<module>.rules file rather than editing this one.
+    //
+    // ── Why this module cannot use canWriteRecord() ──────────────────────────
+    //
+    // The shared helper in 10-helpers.rules grants write to region admins, entity
+    // admins AND site admins, which is right for every other operational
+    // collection and wrong for exactly this one. In packages/domain/src/rbac.ts,
+    // SITE_ADMIN_WRITABLE excludes 'risk': a Site Admin may VIEW and EXPORT a risk
+    // assessment but not author one.
+    //
+    // The reason is worth having in front of anyone editing this file. A risk
+    // assessment is the document that authorises work to proceed. Moving a residual
+    // score from Critical to Medium removes the control regime a site was told to
+    // operate under, and the person under the most pressure to make that number
+    // smaller is the person running the site. So authorship sits with the roles
+    // above them, while the Site Admin — who needs the register daily to actually
+    // run those controls — keeps full read and export.
+    //
+    // Widening `canWriteRisk` below to include site_admin would put this rule and
+    // the permission table into disagreement, which means the app and the database
+    // would enforce two different policies. If that boundary is ever meant to
+    // change, rbac.ts is where it changes first.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/riskAssessments/{riskId} {
+
+      // Deliberately NOT canWriteRecord: site_admin is absent. See the header.
+      function canWriteRisk(oid, region, entity) {
+        return isAdmin(oid)
+          || (inOrg(oid) && (
+               hasGrant('region_admin', region)
+               || hasGrant('entity_admin', entity)
+             ));
+      }
+
+      // ── Matrix sanity, as defence in depth ────────────────────────────────
+      //
+      // The API layer validates these with messages an assessor can act on
+      // (packages/domain/src/risk.ts). They are repeated here because a residual
+      // score above the inherent one could never be legitimate from any client, by
+      // any path — which is the standard for putting something in a rule.
+      //
+      // `is number` rather than `is int` on purpose. Both the Admin SDK and the web
+      // SDK normally encode 3 as an integer, but "normally" is not a property to
+      // stake a write on: if any client or any future SDK version sent 3.0 as a
+      // double, `is int` would DENY a perfectly good assessment, and a denied write
+      // is a hard failure with no useful message. Non-integers like 2.5 are refused
+      // in the API layer instead, where the assessor is told why.
+      function ratingOk(v) {
+        return v is number && v >= 1 && v <= 5;
+      }
+
+      function matrixOk(d) {
+        return ratingOk(d.inherentLikelihood)
+          && ratingOk(d.inherentSeverity)
+          && ratingOk(d.residualLikelihood)
+          && ratingOk(d.residualSeverity);
+      }
+
+      // Equality is allowed. residual == inherent says the controls in place do not
+      // measurably reduce this risk, which is an honest answer and a more useful
+      // one than a reduction invented to satisfy a validator.
+      function residualNotAboveInherent(d) {
+        return d.residualLikelihood * d.residualSeverity
+            <= d.inherentLikelihood * d.inherentSeverity;
+      }
+
+      function riskShapeOk(d) {
+        return d.ref is string
+          && d.activity is string
+          && d.hazardCategory is string
+          && matrixOk(d)
+          && residualNotAboveInherent(d);
+      }
+
+      // ── Read: the ordinary reach, which includes site_admin and employee ────
+      //
+      // Read is the shared predicate precisely because the write path is not. An
+      // Employee and a Site Admin at the site can see its hazards — they are the
+      // people who have to work to them.
+      allow read: if canReach(orgId, resource.data);
+
+      allow create: if canWriteRisk(
+                         orgId,
+                         request.resource.data.region,
+                         request.resource.data.entity)
+                    && placementMatches(orgId, request.resource.data)
+                    && hasBaseFields(request.resource.data)
+                    && isAuthoredByCaller(request.resource.data)
+                    && riskShapeOk(request.resource.data);
+
+      // ── Both placements, before AND after ─────────────────────────────────
+      //
+      // Checking only the incoming values lets a North Region Admin take over a
+      // South assessment by writing `region: "North"` onto it; checking only the
+      // existing ones is the mirror failure. `immutablesUnchanged` freezes siteId
+      // as well, so in practice a move is impossible rather than merely refused —
+      // this pair is what makes that true even if siteId were ever unfrozen.
+      allow update: if canWriteRisk(orgId, resource.data.region, resource.data.entity)
+                    && canWriteRisk(orgId, request.resource.data.region, request.resource.data.entity)
+                    && immutablesUnchanged()
+                    && isAuthoredByCaller(request.resource.data)
+                    && riskShapeOk(request.resource.data);
+
+      // ── No hard delete, for anyone, including Admin ────────────────────────
+      //
+      // A hazard that was assessed and then destroyed leaves a hole in the audit
+      // trail exactly where an investigator would look. Withdrawal is a soft delete
+      // — a `deletedAt` stamp, which travels the `update` path above — and `purge`
+      // runs server-side under a retention policy that no client can reach.
+      allow delete: if false;
+
+      match /revisions/{revisionId} {
+        allow read: if canReach(orgId, resource.data);
+        // Revisions are written server-side so history cannot be authored.
+        allow write: if false;
+      }
+    }

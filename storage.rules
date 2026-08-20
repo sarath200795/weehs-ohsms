@@ -1,0 +1,83 @@
+rules_version = '2';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Object storage holds CIPHERTEXT only.
+//
+// Every attachment is encrypted in the browser before upload (see
+// packages/ports BlobStore, which deliberately exposes no plaintext put), so
+// these rules govern who may fetch an opaque blob — not who may read its
+// contents. Content access is governed by whether the caller holds the key.
+//
+// That layering is what makes the reference's production bug impossible here:
+// an inline base64 fallback path wrote a photograph into a document in the clear
+// while both encryption backfills reported success. With no plaintext write path
+// at the port, there is nowhere for that fallback to live.
+// ─────────────────────────────────────────────────────────────────────────────
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function inOrg(orgId) {
+      return signedIn()
+        && 'orgId' in request.auth.token
+        && request.auth.token.orgId == orgId;
+    }
+
+    function isAdmin(orgId) {
+      return inOrg(orgId)
+        && 'grants' in request.auth.token
+        && request.auth.token.grants.hasAny(['admin:*']);
+    }
+
+    /**
+     * Does the caller hold the medical key class?
+     *
+     * A dedicated boolean claim rather than an inspection of `grants`, because a
+     * Storage path carries no region or entity to compare a scoped grant against
+     * — and the rules language cannot test whether any element of a list starts
+     * with a prefix. An earlier draft here wrote
+     * `grants.hasAny(['region_admin:*'])`, which looks like a wildcard and is
+     * not: it matches only the literal string `region_admin:*`, so every Region
+     * and Entity Admin would have been silently denied their own medical files.
+     *
+     * The claim is derived from KEY_CLASS_ROLES in packages/domain when the token
+     * is minted, so it cannot drift from the permission model by hand-editing.
+     */
+    function hasMedicalKey(orgId) {
+      return inOrg(orgId)
+        && 'med' in request.auth.token
+        && request.auth.token.med == true;
+    }
+
+    // 25 MB. Large enough for a site photo set or a scanned certificate,
+    // small enough that a single upload cannot be used to run up a bill.
+    function withinSizeLimit() {
+      return request.resource.size < 25 * 1024 * 1024;
+    }
+
+    // General-class attachments: incident photos, drill photos, documents.
+    match /organizations/{orgId}/general/{allPaths=**} {
+      allow read: if inOrg(orgId);
+      allow write: if inOrg(orgId) && withinSizeLimit();
+    }
+
+    // Medical-class objects: GP letters, fit notes, discharge summaries.
+    //
+    // Write is open to any member of the org because the person at the site
+    // attaches the record; read is confined to the wider admins, matching both
+    // the Firestore rule on /injuries and the medical key class. A Site Admin can
+    // upload a fit note and cannot fetch it back.
+    match /organizations/{orgId}/medical/{allPaths=**} {
+      allow read: if hasMedicalKey(orgId);
+      allow write: if inOrg(orgId) && withinSizeLimit();
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

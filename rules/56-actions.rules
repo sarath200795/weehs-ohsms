@@ -1,0 +1,50 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Corrective and preventive actions — one collection for every module.
+    //
+    // The reference implementation embedded actions inside each module's own
+    // documents and reconciled them with per-source adapters, one of which used
+    // the ARRAY INDEX as a row handle. A concurrent insert shifted every later
+    // index and the tracker's next write landed on the wrong action — in a CAPA
+    // tracker, an open corrective action silently marked closed. A collection
+    // gives every row a real identifier because it has no other option.
+    //
+    // ── Note on the path ─────────────────────────────────────────────────────
+    //
+    // Written as a full `/organizations/{orgId}/...` match. 20-org.rules closes
+    // its own org block, so a fragment loaded after it is at the top level: a
+    // nested `match /actions/{id}` here would silently describe a ROOT collection
+    // that does not exist, leaving the real path to fall through to the
+    // default-deny footer. That fails closed rather than open, which is why it
+    // would have gone unnoticed — the rule would simply never have applied.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/actions/{actionId} {
+
+      // Reads are scoped like every other record. An action names a failure, a
+      // site and the person responsible for fixing it, which is not information
+      // the whole org needs.
+      //
+      // The owner clause is what makes the tracker usable: somebody assigned work
+      // must be able to see it even when the record sits at a site outside their
+      // grant — a contractor's supervisor, an engineer covering two regions.
+      allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && (
+             canReachRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+             || resource.data.ownerUid == request.auth.uid
+           ));
+
+      // ── No client write path ────────────────────────────────────────────────
+      //
+      // Deliberately absolute, and stricter than the other modules. Three rules
+      // decide whether a status change is legitimate — the vocabulary is closed,
+      // a no-op is refused, and reopening a completed action requires a reason —
+      // and none of them can be expressed here. A rules-language approximation
+      // would be a second, weaker copy of a policy that exists to keep the CAPA
+      // record trustworthy.
+      //
+      // So every write goes through apps/web/src/server/actions-tracker.ts. The
+      // thing this prevents is the worst outcome the module has: an outstanding
+      // corrective action marked closed without the reason that makes the closure
+      // auditable.
+      allow write: if false;
+    }

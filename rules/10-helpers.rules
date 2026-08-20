@@ -1,0 +1,140 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Shared predicates.
+    //
+    // ── Why these read custom claims rather than a membership document ────────
+    //
+    // A rule that calls get() spends a document read every time it is evaluated,
+    // on every document in a query. A list of 200 incidents that checks
+    // membership by get() costs 200 extra reads — and the same check runs again
+    // for the next page. It is the standard way a Firestore bill becomes a
+    // surprise.
+    //
+    // The role model makes claims viable: every assignment is ONE role at ONE
+    // scope value (a region name, an entity name, or a site id), so a member's
+    // full grant set fits comfortably inside the 1000-byte claim limit. A model
+    // where a site admin held an arbitrary list of sites would not fit, and would
+    // have forced the get().
+    //
+    // Claims are refreshed by bumping `v` when a membership changes; the API
+    // layer calls AuthProvider.invalidateClaims. Until the token refreshes, a
+    // revoked grant can persist for the token's remaining lifetime, so anything
+    // that must revoke instantly is enforced in the API layer as well.
+    //
+    // ── Defence in depth, not the only defence ───────────────────────────────
+    //
+    // These rules are coarse on purpose: tenant isolation, scope, and the
+    // append-only guarantees. Fine-grained authorization (workflow stage
+    // legality, field-level permission, record ownership) lives in the API
+    // layer, which is also what keeps it portable off Firestore. A rule here
+    // should be read as "this could never be legitimate", not as the whole
+    // policy.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function claims() {
+      return request.auth.token;
+    }
+
+    // Every claim-derived helper is guarded, because a rule that RAISES denies.
+    // An account provisioned without claims would otherwise lock out of
+    // everything with no diagnosable error.
+    function hasClaims() {
+      return signedIn() && 'orgId' in claims() && 'grants' in claims();
+    }
+
+    function inOrg(orgId) {
+      return hasClaims() && claims().orgId == orgId;
+    }
+
+    // grants is a list of "role:scopeId" strings — compact enough for the claim
+    // budget, and comparable without list-of-map support in the rules language.
+    function grants() {
+      return claims().grants;
+    }
+
+    function hasGrant(role, scopeId) {
+      return grants().hasAny([role + ':' + scopeId]);
+    }
+
+    function isAdmin(orgId) {
+      return inOrg(orgId) && grants().hasAny(['admin:*']);
+    }
+
+    // Region and entity are INDEPENDENT axes above site: a site belongs to one
+    // region and one entity, and neither dimension contains the other. So a
+    // record is reachable if any one of the caller's grants matches on any axis.
+    function canReachRecord(orgId, siteId, region, entity) {
+      return isAdmin(orgId)
+        || (inOrg(orgId) && (
+             hasGrant('region_admin', region)
+             || hasGrant('entity_admin', entity)
+             || hasGrant('site_admin', siteId)
+             || hasGrant('employee', siteId)
+           ));
+    }
+
+    function canReach(orgId, data) {
+      return canReachRecord(orgId, data.siteId, data.region, data.entity);
+    }
+
+    // Write authority. Employees never write; site admins may not delete.
+    function canWriteRecord(orgId, siteId, region, entity) {
+      return isAdmin(orgId)
+        || (inOrg(orgId) && (
+             hasGrant('region_admin', region)
+             || hasGrant('entity_admin', entity)
+             || hasGrant('site_admin', siteId)
+           ));
+    }
+
+    function canDeleteRecord(orgId, siteId, region, entity) {
+      return isAdmin(orgId)
+        || (inOrg(orgId) && (
+             hasGrant('region_admin', region)
+             || hasGrant('entity_admin', entity)
+           ));
+    }
+
+    // ── Shape guarantees ─────────────────────────────────────────────────────
+
+    // A record may not be written into a tenant, site, region or entity other
+    // than the one the path and the caller's grant say. Without this a caller
+    // with a legitimate grant could write a document labelled for somewhere else
+    // and make it visible to the wrong audience.
+    function placementMatches(orgId, data) {
+      return data.orgId == orgId
+        && data.siteId is string
+        && data.region is string
+        && data.entity is string;
+    }
+
+    // schemaVersion must be present so a record can always be rendered under the
+    // schema it was captured with. See packages/domain BaseDocument.
+    function hasBaseFields(data) {
+      return data.schemaVersion is int
+        && data.createdAt is string
+        && data.createdBy is string
+        && data.updatedAt is string
+        && data.updatedBy is string;
+    }
+
+    function isAuthoredByCaller(data) {
+      return data.updatedBy == request.auth.uid;
+    }
+
+    // Immutable once written. Changing who created a record, when, or where it
+    // lives would rewrite history in a system whose value is its audit trail.
+    function immutablesUnchanged() {
+      return request.resource.data.orgId == resource.data.orgId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.siteId == resource.data.siteId;
+    }
+
+    function isSoftDeleteOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['deletedAt', 'updatedAt', 'updatedBy']);
+    }

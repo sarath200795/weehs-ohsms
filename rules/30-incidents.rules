@@ -1,0 +1,89 @@
+    // ─────────────────────────────────────────────────────────────────────────
+    // Incidents, and the injury records that hang off them.
+    //
+    // This fragment is owned by the incidents module. Other modules add their own
+    // NN-<module>.rules file rather than editing this one.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    match /organizations/{orgId}/incidents/{incidentId} {
+
+      allow read: if canReach(orgId, resource.data);
+
+      allow create: if canWriteRecord(
+                         orgId,
+                         request.resource.data.siteId,
+                         request.resource.data.region,
+                         request.resource.data.entity)
+                    && placementMatches(orgId, request.resource.data)
+                    && hasBaseFields(request.resource.data)
+                    && isAuthoredByCaller(request.resource.data);
+
+      allow update: if canWriteRecord(orgId, resource.data.siteId, resource.data.region, resource.data.entity)
+                    && immutablesUnchanged()
+                    && isAuthoredByCaller(request.resource.data);
+
+      // Soft delete only. `purge` runs server-side under a retention policy, so
+      // no client can destroy a safety record.
+      allow delete: if false;
+
+      // ── Injuries: a named colleague's clinical record ───────────────────────
+      //
+      // The permission split here mirrors the medical key class exactly, and the
+      // mirroring is the point. From the reference's crypto/policy.js: a key
+      // class that does not line up with its access rule "either locks people out
+      // of data they are entitled to or hands it to people the rules refuse".
+      //
+      // Site Admins and Employees CREATE and UPDATE injury records — the person
+      // at the site is who fills the report in — and cannot READ them back. The
+      // rule refuses the read; the absent medical key means that even if this
+      // rule were later widened by accident, they would receive ciphertext rather
+      // than a colleague's medication.
+      match /injuries/{injuryId} {
+        allow read: if isAdmin(orgId)
+          || (inOrg(orgId) && (grants().hasAny(['region_admin:' + resource.data.region])
+                               || grants().hasAny(['entity_admin:' + resource.data.entity])));
+
+        allow create: if canWriteRecord(
+                           orgId,
+                           request.resource.data.siteId,
+                           request.resource.data.region,
+                           request.resource.data.entity)
+                      && placementMatches(orgId, request.resource.data)
+                      && hasBaseFields(request.resource.data)
+                      && isAuthoredByCaller(request.resource.data);
+
+        allow update: if canWriteRecord(orgId, request.resource.data.siteId, request.resource.data.region, request.resource.data.entity)
+                      && request.resource.data.orgId == orgId
+                      && isAuthoredByCaller(request.resource.data);
+
+        allow delete: if false;
+      }
+
+      match /revisions/{revisionId} {
+        allow read: if canReach(orgId, resource.data);
+        // Revisions are written server-side so history cannot be authored.
+        allow write: if false;
+      }
+    }
+
+    match /organizations/{orgId}/illnesses/{illnessId} {
+      // Same medical boundary as /injuries.
+      allow read: if isAdmin(orgId)
+        || (inOrg(orgId) && (grants().hasAny(['region_admin:' + resource.data.region])
+                             || grants().hasAny(['entity_admin:' + resource.data.entity])));
+
+      allow create: if canWriteRecord(
+                         orgId,
+                         request.resource.data.siteId,
+                         request.resource.data.region,
+                         request.resource.data.entity)
+                    && placementMatches(orgId, request.resource.data)
+                    && hasBaseFields(request.resource.data)
+                    && isAuthoredByCaller(request.resource.data);
+
+      allow update: if canWriteRecord(orgId, request.resource.data.siteId, request.resource.data.region, request.resource.data.entity)
+                    && request.resource.data.orgId == orgId
+                    && isAuthoredByCaller(request.resource.data);
+
+      allow delete: if false;
+    }
